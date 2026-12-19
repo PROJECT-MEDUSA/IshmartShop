@@ -4,9 +4,9 @@
 
 The dashboard is served by the existing FastAPI application at `http://localhost:8000/admin`.
 The app uses SQLite for WhatsApp order writes and admin API reads. By default the database is
-`data/ishmartshop.sqlite3` locally. Set `SHOP_DB_PATH` to an explicit SQLite file path to keep
-using an existing database. On Render, the default is `/var/data/ishmartshop.sqlite3`; attach a
-persistent disk mounted at `/var/data` to retain orders and menu changes across deployments.
+`data/ishmartshop.sqlite3` locally and on Render. Set `SHOP_DB_PATH` to an explicit SQLite file
+path to keep using an existing database or a mounted disk. To persist Render data across deploys,
+attach a disk mounted at `/var/data` and set `SHOP_DB_PATH=/var/data/ishmartshop.sqlite3`.
 SQLite schema creation and migrations run automatically at startup. On first startup, products
 are seeded from `test_menu.json` and remain marked as test data.
 

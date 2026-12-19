@@ -9,12 +9,15 @@ from pathlib import Path
 from database_migrations import migrate_customizations
 
 ROOT = Path(__file__).resolve().parent
-if os.getenv("SHOP_DB_PATH"):
-    DB_PATH = Path(os.environ["SHOP_DB_PATH"])
-elif os.getenv("RENDER", "").lower() == "true":
-    DB_PATH = Path(os.getenv("RENDER_DISK_PATH", "/var/data")) / "ishmartshop.sqlite3"
-else:
-    DB_PATH = ROOT / "data" / "ishmartshop.sqlite3"
+
+
+def configured_db_path(environ=None, root=ROOT):
+    settings = os.environ if environ is None else environ
+    configured_path = str(settings.get("SHOP_DB_PATH", "")).strip()
+    return Path(configured_path) if configured_path else Path(root) / "data" / "ishmartshop.sqlite3"
+
+
+DB_PATH = configured_db_path()
 LEGACY_ORDERS = ROOT / "data" / "orders.json"
 MENU_FILE = ROOT / "test_menu.json"
 
