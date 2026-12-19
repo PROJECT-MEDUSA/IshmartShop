@@ -636,5 +636,18 @@ class Database:
             return cursor.rowcount > 0
 
 
-# Shared app repository; SQLite connections are short-lived and safe across worker threads.
-db = Database()
+# Shared app repository. MongoDB is used whenever MONGODB_URI is configured.
+# SQLite remains available as a compatibility fallback and as the import source.
+if os.getenv("MONGODB_URI", "").strip():
+    try:
+        from mongo_database import MongoDatabase
+        from mongodb_connection import MongoUnavailableError
+
+        try:
+            db = MongoDatabase(DB_PATH)
+        except MongoUnavailableError:
+            db = Database()
+    except ImportError:
+        db = Database()
+else:
+    db = Database()

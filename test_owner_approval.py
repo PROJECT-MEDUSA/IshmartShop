@@ -20,6 +20,7 @@ def owner_db(monkeypatch):
     monkeypatch.setenv("SHOP_OWNER_PHONE", "9705974665")
     monkeypatch.setenv("OWNER_PAIRING_SECRET", "test-long-owner-secret")
     monkeypatch.setattr(app_module, "owner_pairing_attempts", {})
+    monkeypatch.setattr(app_module, "owner_lid_cache", {})
     yield database
     temp_dir.cleanup()
 
@@ -202,7 +203,7 @@ def test_lid_lookup_failure_falls_back_to_customer_flow(owner_db, monkeypatch):
     ask_ai.assert_called_once()
 
 
-@pytest.mark.parametrize("phrase", ["1", "accept", "Accept order", "approve", "ok accept", "✅"])
+@pytest.mark.parametrize("phrase", ["1", "accept", "Accept order", "approve", "ok accept", "✅", "  ACCEPT   order!!! "])
 def test_each_accepted_owner_command_phrase(owner_db, monkeypatch, phrase):
     order = create_order(owner_db)
     owner_db.set_business_setting("owner_chat_ids", ["9700000011@lid"])
@@ -210,6 +211,28 @@ def test_each_accepted_owner_command_phrase(owner_db, monkeypatch, phrase):
     monkeypatch.setattr(app_module, "send_text", send_text)
 
     run(phrase, "9700000011@lid")
+
+    assert owner_db.get_order(order["order_id"])["status"] == "accepted"
+
+
+@pytest.mark.parametrize("phrase", ["2", "reject", "Reject order", "decline", "❌", "  REJECT   ORDER!!! "])
+def test_each_rejected_owner_command_phrase(owner_db, monkeypatch, phrase):
+    order = create_order(owner_db)
+    owner_db.set_business_setting("owner_chat_ids", ["9700000015@lid"])
+    send_text = AsyncMock(return_value=True)
+    monkeypatch.setattr(app_module, "send_text", send_text)
+
+    run(phrase, "9700000015@lid")
+
+    assert owner_db.get_order(order["order_id"])["status"] == "rejected"
+
+
+def test_numeric_command_can_include_order_id(owner_db, monkeypatch):
+    order = create_order(owner_db)
+    owner_db.set_business_setting("owner_chat_ids", ["9700000016@lid"])
+    monkeypatch.setattr(app_module, "send_text", AsyncMock(return_value=True))
+
+    run(f"1 {order['order_id']}!!!", "9700000016@lid")
 
     assert owner_db.get_order(order["order_id"])["status"] == "accepted"
 
@@ -239,6 +262,106 @@ def test_unpaired_owner_command_hint(owner_db, monkeypatch, phrase):
     run(phrase, chat)
 
     assert send_text.await_args.args[1] == "Owner commands only work from the paired owner phone. Owners: send /owner <secret> to pair."
+
+
+def test_unpaired_command_does_not_override_pending_checkout_question(owner_db, monkeypatch):
+    chat = "9800000017@lid"
+    cart = Cart()
+    process_customer_message(cart, "2 chicken momo", owner_db, chat)
+    process_customer_message(cart, "checkout", owner_db, chat)
+    cart.save(owner_db, chat)
+    monkeypatch.setattr(app_module, "resolve_lid_owner", AsyncMock(return_value=False))
+    send_text = AsyncMock(return_value=True)
+    monkeypatch.setattr(app_module, "send_text", send_text)
+
+    run("accept", chat)
+
+    assert "full name" in send_text.await_args.args[1].lower()
+
+
+def test_lid_resolution_uses_waha_api_and_remembers_owner(owner_db, monkeypatch):
+    chat = "9705974665@lid"
+    calls = []
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"phone": "+977 9705974665"}
+
+    class MockClient:
+        def __init__(self, timeout):
+            assert timeout == 10
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            calls.append((url, headers))
+            return Response()
+
+    monkeypatch.setattr(app_module.httpx, "AsyncClient", MockClient)
+    monkeypatch.setattr(app_module, "WAHA_SESSION", "test-session")
+    monkeypatch.setattr(app_module, "WAHA_KEY", "test-api-key")
+    send_text = AsyncMock(return_value=True)
+    monkeypatch.setattr(app_module, "send_text", send_text)
+
+    run("/whoami", chat)
+    run("accept", chat)
+
+    assert calls == [("http://localhost:3000/api/test-session/lids/9705974665", {"X-Api-Key": "test-api-key"})]
+    assert owner_db.get_business_setting("owner_chat_ids") == [chat]
+    assert send_text.await_args_list[0].args[1] == "You are the shop owner."
+
+
+def test_lid_lookup_failure_is_cached_and_falls_back_to_customer(owner_db, monkeypatch):
+    chat = "9800000018@lid"
+    calls = []
+
+    class Response:
+        status_code = 404
+
+    class MockClient:
+        def __init__(self, timeout):
+            assert timeout == 10
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers):
+            calls.append(url)
+            return Response()
+
+    monkeypatch.setattr(app_module.httpx, "AsyncClient", MockClient)
+    monkeypatch.setattr(app_module, "WAHA_SESSION", "test-session")
+    send_text = AsyncMock(return_value=True)
+    ask_ai = Mock(return_value={"intent": "reply", "reply": "Customer flow"})
+    monkeypatch.setattr(app_module, "send_text", send_text)
+    monkeypatch.setattr(app_module, "ask_ai", ask_ai)
+
+    run("hello", chat)
+    run("another message", chat)
+
+    assert calls == ["http://localhost:3000/api/test-session/lids/9800000018"]
+    assert ask_ai.call_count == 2
+    assert send_text.await_args_list[-1].args[1] == "Customer flow"
+
+
+def test_incoming_debug_line_masks_chat_id_and_message(owner_db, monkeypatch, capsys):
+    chat = "980000001234@lid"
+    owner_db.set_business_setting("owner_chat_ids", [chat])
+    monkeypatch.setattr(app_module, "send_text", AsyncMock(return_value=True))
+
+    run("/owner test-long-owner-secret", chat)
+
+    output = capsys.readouterr().out.strip().splitlines()
+    assert output == ["sender=1234@lid is_owner=True reason=paired"]
 
 
 def test_customer_sending_1_during_quantity_question(owner_db, monkeypatch):

@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -542,3 +543,55 @@ class MongoDatabase:
             self.collection("product_customizations").delete_many({"option_id": int(option_id)})
             return True
         return False
+
+    @contextmanager
+    def connection(self):
+        """Compatibility context for legacy route and test SQL access."""
+        parent = self
+
+        class CompatibilityConnection:
+            def execute(self, query, params=()):
+                upper = query.strip().upper()
+                if upper.startswith("DELETE FROM "):
+                    table = upper.replace("DELETE FROM ", "", 1).split()[0].lower()
+                    parent.collection(table).delete_many({})
+                    return []
+                if "order_status_history" in query:
+                    if isinstance(params, tuple):
+                        order_row_id = params[0] if params else None
+                    else:
+                        order_row_id = params
+                    if order_row_id is None:
+                        raise RuntimeError("MongoDB status history query requires an order id")
+                    rows = parent.collection("order_status_history").find({"order_id": int(order_row_id)}).sort("id", 1)
+                    return [dict(old_status=r.get("old_status"), new_status=r.get("new_status"), changed_at=r.get("changed_at")) for r in rows]
+                raise RuntimeError("Direct SQLite-style SQL is not supported by MongoDatabase")
+
+        yield CompatibilityConnection()
+
+    def _seed_test_menu(self, connection=None):
+        menu_path = ROOT / "test_menu.json"
+        if not menu_path.exists():
+            return
+        menu = json.loads(menu_path.read_text(encoding="utf-8"))
+        now = utc_now()
+        for item in menu.get("items", []):
+            name = str(item["name"]).strip()
+            if not name:
+                continue
+            if self.collection("products").find_one({"name": re.compile("^" + re.escape(name) + "$", re.I)}):
+                continue
+            product_id = self._next_id("products")
+            self.collection("products").insert_one({
+                "id": product_id,
+                "name": name,
+                "description": str(item.get("description", "")),
+                "price": int(item["price"]),
+                "category": str(item.get("category", "Uncategorized")),
+                "aliases": list(item.get("aliases", [])),
+                "available": bool(item.get("available", True)),
+                "archived": False,
+                "is_test_data": bool(menu.get("test_data", False)),
+                "created_at": now,
+                "updated_at": now,
+            })

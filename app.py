@@ -19,8 +19,10 @@ import hashlib
 import json
 import sqlite3
 import time
+import unicodedata
 from pathlib import Path
 import re
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 
@@ -110,9 +112,9 @@ async def send_text(chat_id: str, text: str):
                 headers={"X-Api-Key": WAHA_KEY},
                 json={"session": WAHA_SESSION, "chatId": chat_id, "text": text},
             )
-        print("WAHA send:", r.status_code, r.text[:200])
+        print("WAHA send status:", r.status_code)
         if r.status_code >= 400:
-            print("WAHA send failed:", r.status_code, r.text[:200])
+            print("WAHA send failed:", r.status_code)
             return False
         return True
     except Exception as e:
@@ -125,7 +127,7 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
     owner, owner_reason = await resolved_owner_identity(chat_id)
     print(f"sender={mask_chat_id(chat_id)} is_owner={owner} reason={owner_reason}")
 
-    if str(text).strip() == "/whoami":
+    if str(text) == "/whoami":
         await send_text(chat_id, "You are the shop owner." if owner else "You are a customer.")
         return
 
@@ -167,36 +169,34 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
 
     if owner:
         raw_clean = re.sub(r"\s+", " ", str(text).strip())
-        raw_clean = re.sub(r"[.!?,;:]+$", "", raw_clean).strip()
-        normalized = raw_clean.lower()
-        if normalized not in {"✅", "❌"}:
-            normalized = normalized.strip("✅❌ ")
+        while raw_clean and unicodedata.category(raw_clean[-1]).startswith("P"):
+            raw_clean = raw_clean[:-1].rstrip()
+        normalized = raw_clean.casefold()
         action = ""
         order_id = ""
         reason = ""
 
-        accept_phrases = {"1", "accept", "accept order", "approve", "ok accept", "✅"}
-        reject_phrases = {"2", "reject", "reject order", "decline", "❌"}
-
-        if normalized in accept_phrases:
-            action = "accepted"
-        elif normalized in reject_phrases:
-            action = "rejected"
-        else:
-            for prefix in ("accept order", "ok accept", "accept", "approve"):
-                if normalized.startswith(prefix + " "):
-                    action = "accepted"
-                    order_id = raw_clean[len(prefix):].strip()
-                    break
-            if not action:
-                for prefix in ("reject order", "reject", "decline"):
-                    if normalized.startswith(prefix + " "):
-                        action = "rejected"
-                        remainder = raw_clean[len(prefix):].strip()
-                        parts = remainder.split(maxsplit=1)
-                        order_id = parts[0] if parts else ""
-                        reason = parts[1].strip() if len(parts) > 1 else ""
-                        break
+        command_phrases = (
+            ("accepted", "accept order"), ("accepted", "ok accept"),
+            ("accepted", "approve"), ("accepted", "accept"), ("accepted", "1"),
+            ("accepted", "✅"), ("rejected", "reject order"),
+            ("rejected", "decline"), ("rejected", "reject"),
+            ("rejected", "2"), ("rejected", "❌"),
+        )
+        for command_action, phrase in command_phrases:
+            if normalized == phrase:
+                action = command_action
+                break
+            if normalized.startswith(phrase + " "):
+                action = command_action
+                remainder = raw_clean[len(phrase):].strip()
+                if command_action == "rejected":
+                    parts = remainder.split(maxsplit=1)
+                    order_id = parts[0] if parts else ""
+                    reason = parts[1].strip() if len(parts) > 1 else ""
+                else:
+                    order_id = remainder
+                break
 
         if action:
             if not order_id:
@@ -228,7 +228,19 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
         await send_text(chat_id, owner_help())
         return
 
-    cart = Cart.load(db, chat_id)
+    if not owner:
+        cart = Cart.load(db, chat_id)
+        owner_command = re.sub(r"\s+", " ", str(text).strip()).casefold()
+        while owner_command and unicodedata.category(owner_command[-1]).startswith("P"):
+            owner_command = owner_command[:-1].rstrip()
+        if (
+            owner_command in {"accept", "accept order", "reject", "reject order"}
+            and not (cart.state == "collecting_customer_details" and cart.pending_question)
+        ):
+            await send_text(chat_id, "Owner commands only work from the paired owner phone. Owners: send /owner <secret> to pair.")
+            return
+    else:
+        cart = Cart.load(db, chat_id)
     if customer_name and not cart.customer_name:
         cart.customer_name = customer_name
     answer, action = process_customer_message(cart, text, db, chat_id)
@@ -256,7 +268,7 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
             cart.awaiting_confirmation = False
 
             destinations = list(dict.fromkeys(owner_chat_ids()))
-            owner_phone = normalize_nepal_phone(os.getenv("SHOP_OWNER_PHONE", ""))
+            owner_phone = normalize_nepal_phone(SHOP_OWNER_PHONE)
             if owner_phone:
                 destinations.append(owner_phone + "@c.us")
 
@@ -527,8 +539,6 @@ async def waha(req: Request, bg: BackgroundTasks):
         if not db.claim_webhook(str(event_id)):
             return {"ok": True}
 
-    logged_text = "[redacted pairing message]" if str(text).startswith("/owner ") else str(text)[:200]
-    print(f"Incoming WAHA message chat={chat_id} text={logged_text}")
     bg.add_task(handle, chat_id, text, customer_name)
     return {"ok": True}
 
@@ -630,7 +640,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
             if WAHA_SESSION:
                 async with httpx.AsyncClient(timeout=10) as client:
                     response = await client.get(
-                        f"{WAHA_URL}/api/{WAHA_SESSION}/lids/{lid}",
+                        f"{WAHA_URL}/api/{quote(WAHA_SESSION, safe='')}/lids/{quote(lid, safe='')}",
                         headers={"X-Api-Key": WAHA_KEY},
                     )
                     if response.status_code < 400:
@@ -647,7 +657,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
     if resolved and owner_phone and resolved == owner_phone:
         ids = owner_chat_ids()
         if chat_id not in ids:
-            ids = (ids + [chat_id])[:5]
+            ids.append(chat_id)
             db.set_business_setting("owner_chat_ids", ids)
         return True
     return False
@@ -914,8 +924,6 @@ async def waha(req: Request, bg: BackgroundTasks):
         if not db.claim_webhook(str(event_id)):
             return {"ok": True}
 
-    logged_text = "[redacted pairing message]" if str(text).startswith("/owner ") else str(text)[:200]
-    print(f"Incoming WAHA message chat={chat_id} text={logged_text}")
     bg.add_task(handle, chat_id, text, customer_name)
     return {"ok": True}
 
@@ -1017,7 +1025,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
             if WAHA_SESSION:
                 async with httpx.AsyncClient(timeout=10) as client:
                     response = await client.get(
-                        f"{WAHA_URL}/api/{WAHA_SESSION}/lids/{lid}",
+                        f"{WAHA_URL}/api/{quote(WAHA_SESSION, safe='')}/lids/{quote(lid, safe='')}",
                         headers={"X-Api-Key": WAHA_KEY},
                     )
                     if response.status_code < 400:
@@ -1034,7 +1042,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
     if resolved and owner_phone and resolved == owner_phone:
         ids = owner_chat_ids()
         if chat_id not in ids:
-            ids = (ids + [chat_id])[:5]
+            ids.append(chat_id)
             db.set_business_setting("owner_chat_ids", ids)
         return True
     return False
@@ -1301,8 +1309,6 @@ async def waha(req: Request, bg: BackgroundTasks):
         if not db.claim_webhook(str(event_id)):
             return {"ok": True}
 
-    logged_text = "[redacted pairing message]" if str(text).startswith("/owner ") else str(text)[:200]
-    print(f"Incoming WAHA message chat={chat_id} text={logged_text}")
     bg.add_task(handle, chat_id, text, customer_name)
     return {"ok": True}
 
@@ -1404,7 +1410,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
             if WAHA_SESSION:
                 async with httpx.AsyncClient(timeout=10) as client:
                     response = await client.get(
-                        f"{WAHA_URL}/api/{WAHA_SESSION}/lids/{lid}",
+                        f"{WAHA_URL}/api/{quote(WAHA_SESSION, safe='')}/lids/{quote(lid, safe='')}",
                         headers={"X-Api-Key": WAHA_KEY},
                     )
                     if response.status_code < 400:
@@ -1421,7 +1427,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
     if resolved and owner_phone and resolved == owner_phone:
         ids = owner_chat_ids()
         if chat_id not in ids:
-            ids = (ids + [chat_id])[:5]
+            ids.append(chat_id)
             db.set_business_setting("owner_chat_ids", ids)
         return True
     return False
@@ -1688,8 +1694,6 @@ async def waha(req: Request, bg: BackgroundTasks):
         if not db.claim_webhook(str(event_id)):
             return {"ok": True}
 
-    logged_text = "[redacted pairing message]" if str(text).startswith("/owner ") else str(text)[:200]
-    print(f"Incoming WAHA message chat={chat_id} text={logged_text}")
     bg.add_task(handle, chat_id, text, customer_name)
     return {"ok": True}
 
@@ -1705,7 +1709,7 @@ async def apply_order_status(order_id: str, status: str, rejection_reason: str =
     messages = {
         "accepted": "Hajur ko order accept bhayo! Ahile prepare gardai chhau.",
         "rejected": "Maaf garnuhola hajur, hajur ko order ahile accept garna sakiyena." + (f" {rejection_reason.strip()}" if rejection_reason.strip() else ""),
-        "preparing": "Hajur ko order prepare gariraheko cha.",
+        "preparing": "Hajur ko order prepare gardai raheko cha.",
         "ready": "Hajur ko order tayari bhayo.",
         "out_for_delivery": "Hajur ko order delivery ma pathaiyo.",
         "delivered": "Hajur ko order delivered bhayo. Dhanyabad!",
@@ -1791,7 +1795,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
             if WAHA_SESSION:
                 async with httpx.AsyncClient(timeout=10) as client:
                     response = await client.get(
-                        f"{WAHA_URL}/api/{WAHA_SESSION}/lids/{lid}",
+                        f"{WAHA_URL}/api/{quote(WAHA_SESSION, safe='')}/lids/{quote(lid, safe='')}",
                         headers={"X-Api-Key": WAHA_KEY},
                     )
                     if response.status_code < 400:
@@ -1808,7 +1812,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
     if resolved and owner_phone and resolved == owner_phone:
         ids = owner_chat_ids()
         if chat_id not in ids:
-            ids = (ids + [chat_id])[:5]
+            ids.append(chat_id)
             db.set_business_setting("owner_chat_ids", ids)
         return True
     return False
@@ -2075,8 +2079,6 @@ async def waha(req: Request, bg: BackgroundTasks):
         if not db.claim_webhook(str(event_id)):
             return {"ok": True}
 
-    logged_text = "[redacted pairing message]" if str(text).startswith("/owner ") else str(text)[:200]
-    print(f"Incoming WAHA message chat={chat_id} text={logged_text}")
     bg.add_task(handle, chat_id, text, customer_name)
     return {"ok": True}
 
@@ -2092,7 +2094,7 @@ async def apply_order_status(order_id: str, status: str, rejection_reason: str =
     messages = {
         "accepted": "Hajur ko order accept bhayo! Ahile prepare gardai chhau.",
         "rejected": "Maaf garnuhola hajur, hajur ko order ahile accept garna sakiyena." + (f" {rejection_reason.strip()}" if rejection_reason.strip() else ""),
-        "preparing": "Hajur ko order prepare gariraheko cha.",
+        "preparing": "Hajur ko order prepare gardai raheko cha.",
         "ready": "Hajur ko order tayari bhayo.",
         "out_for_delivery": "Hajur ko order delivery ma pathaiyo.",
         "delivered": "Hajur ko order delivered bhayo. Dhanyabad!",
@@ -2178,7 +2180,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
             if WAHA_SESSION:
                 async with httpx.AsyncClient(timeout=10) as client:
                     response = await client.get(
-                        f"{WAHA_URL}/api/{WAHA_SESSION}/lids/{lid}",
+                        f"{WAHA_URL}/api/{quote(WAHA_SESSION, safe='')}/lids/{quote(lid, safe='')}",
                         headers={"X-Api-Key": WAHA_KEY},
                     )
                     if response.status_code < 400:
@@ -2195,7 +2197,7 @@ async def resolve_lid_owner(chat_id: str) -> bool:
     if resolved and owner_phone and resolved == owner_phone:
         ids = owner_chat_ids()
         if chat_id not in ids:
-            ids = (ids + [chat_id])[:5]
+            ids.append(chat_id)
             db.set_business_setting("owner_chat_ids", ids)
         return True
     return False

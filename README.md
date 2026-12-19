@@ -9,6 +9,15 @@ status history, and webhook deduplication. On first startup, products are seeded
 for both the dashboard and the WhatsApp assistant.
 
 Configure `ADMIN_PASSWORD_HASH` and `ADMIN_SESSION_SECRET` in `.env` before signing in.
+
+MongoDB Atlas setup:
+
+- Set `MONGODB_URI` to your Atlas connection string in local `.env` or the Render environment.
+- Optionally set `MONGODB_DB_NAME` (default: `ishmartshop`).
+- Keep `SHOP_DB_PATH` pointing to the existing SQLite file. It is retained and automatically imported once when MongoDB is first used.
+- Do not commit the URI or credentials.
+- On Render, add `MONGODB_URI` in the service's Environment settings and redeploy.
+
 Generate a password hash interactively with:
 
 ```fish
