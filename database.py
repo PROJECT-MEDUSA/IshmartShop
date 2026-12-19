@@ -324,6 +324,8 @@ class Database:
             raise ValueError("A customer-provided or verified and confirmed contact number is required")
         if not cart.fulfillment_confirmed:
             raise ValueError("Delivery or pickup preference is required")
+        if cart.delivery not in {"Delivery", "Pickup"}:
+            raise ValueError("Choose delivery or pickup before confirming")
         if not cart.address.strip() or not cart.address_validated:
             raise ValueError("A specific customer location or address is required")
         if cart.delivery == "Delivery" and not re.search(r"धरान|\bdharan\b", cart.address, re.I):

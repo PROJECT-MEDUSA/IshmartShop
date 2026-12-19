@@ -75,6 +75,12 @@ class DashboardIntegrationTests(unittest.TestCase):
         cart = Cart()
         process_customer_message(cart, "chicken momo 2 plate")
         cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Bijaypur, Dharan"
+        cart.address_validated = True
+        cart.customer_phone = "9779800000000"
+        cart.contact_confirmed = True
+        cart.customer_name = "A Customer"
         order = db.create_order(cart, "9800000000@c.us", "A Customer")
         self.assertEqual(order["total"], 360)
         self.assertEqual(order["items"][0]["unit_price"], 180)
@@ -94,11 +100,23 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(detail["status_history"][-1]["new_status"], "completed")
         self.assertEqual(detail["items"][0]["unit_price"], 180)
 
+    def test_database_rejects_order_without_validated_customer_details(self):
+        cart = Cart()
+        process_customer_message(cart, "chicken momo 2 plate")
+        with self.assertRaisesRegex(ValueError, "full name"):
+            db.create_order(cart, "9800000000@c.us", "A Customer")
+
     def test_customer_detail_and_admin_page(self):
         self.client.post("/api/admin/login", json={"password": "test-password-123"})
         cart = Cart()
-        process_customer_message(cart, "buff momo")
+        process_customer_message(cart, "buff momo 1")
         cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Bijaypur, Dharan"
+        cart.address_validated = True
+        cart.customer_phone = "9779800000001"
+        cart.contact_confirmed = True
+        cart.customer_name = "Second Customer"
         order = db.create_order(cart, "9800000001@c.us", "Second Customer")
         customers = self.client.get("/api/customers").json()
         self.assertEqual(customers[0]["total_orders"], 1)
@@ -107,13 +125,14 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(detail["orders"][0]["order_id"], order["order_id"])
         self.assertEqual(self.client.get("/admin").status_code, 200)
 
-    def test_delivery_service_areas_are_admin_configurable(self):
+    def test_delivery_service_area_cannot_be_broadened_from_dharan(self):
         self.assertEqual(self.client.get("/api/business-settings").status_code, 401)
         self.client.post("/api/admin/login", json={"password": "test-password-123"})
         updated = self.client.put("/api/business-settings", json={"service_areas": ["Dharan", "Itahari"]})
-        self.assertEqual(updated.status_code, 200)
-        self.assertEqual(updated.json()["service_areas"], ["Dharan", "Itahari"])
-        self.assertEqual(self.client.get("/api/business-settings").json()["service_areas"], ["Dharan", "Itahari"])
+        self.assertEqual(updated.status_code, 400)
+        self.assertEqual(self.client.get("/api/business-settings").json()["service_areas"], ["Dharan"])
+        allowed = self.client.put("/api/business-settings", json={"service_areas": ["Dharan"]})
+        self.assertEqual(allowed.status_code, 200)
         invalid = self.client.put("/api/business-settings", json={"service_areas": []})
         self.assertEqual(invalid.status_code, 400)
 
@@ -126,6 +145,7 @@ class DashboardIntegrationTests(unittest.TestCase):
             asyncio.run(app_module.handle(customer, "pickup", "Test Person"))
             asyncio.run(app_module.handle(customer, "checkout", "Test Person"))
             asyncio.run(app_module.handle(customer, "yes", "Test Person"))
+            asyncio.run(app_module.handle(customer, "Ward 5, Bijaypur, Dharan", "Test Person"))
             asyncio.run(app_module.handle(customer, "confirm", "Test Person"))
         owner_call = next(call for call in send_mock.await_args_list if call.args[0] == "9779705974665@c.us")
         self.assertEqual(owner_call.args[0], "9779705974665@c.us")
@@ -135,7 +155,7 @@ class DashboardIntegrationTests(unittest.TestCase):
 
     def test_duplicate_webhook_event_is_claimed_only_once(self):
         self.client.post("/api/admin/login", json={"password": "test-password-123"})
-        payload = {"id": "evt-test-1", "payload": {"from": "9800000003@c.us", "body": "buff momo"}}
+        payload = {"id": "evt-test-1", "payload": {"from": "9800000003@c.us", "body": "buff momo 1"}}
         with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)):
             self.assertEqual(self.client.post("/waha", json=payload).status_code, 200)
             self.assertEqual(self.client.post("/webhook/waha", json=payload).status_code, 200)

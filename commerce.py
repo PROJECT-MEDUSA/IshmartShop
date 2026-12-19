@@ -322,7 +322,7 @@ def _area_rejection(repository):
 def _next_checkout_question(cart, repository):
     cart.state = "collecting_customer_details"
     cart.awaiting_confirmation = False
-    if not cart.customer_name:
+    if not _is_full_name(cart.customer_name):
         cart.pending_question = "name"
         return "Order complete garna tapai ko full name ke ho?"
     if not cart.customer_phone:
@@ -348,7 +348,7 @@ def _next_checkout_question(cart, repository):
 def _save_address(cart, address, repository, city_reply=False):
     candidate = f"{cart.address_candidate}, {address}".strip(", ") if (city_reply or cart.pending_question == "address") and cart.address_candidate else address.strip()
     status = _service_area_status(candidate, repository)
-    if status == "outside" and cart.delivery == "Delivery":
+    if status == "outside":
         cart.address = ""
         cart.address_validated = False
         cart.address_candidate = ""
@@ -476,6 +476,11 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         detail_answer = _handle_pending_answer(cart, stripped, repository)
         if detail_answer:
             return detail_answer, None
+
+    if cart.pending_question == "item_quantity":
+        quantity_answer = _handle_pending_answer(cart, stripped, repository)
+        if quantity_answer:
+            return quantity_answer, None
 
     if cart.pending_question in {"momo_variant", "chowmein_variant"}:
         family = "momo" if cart.pending_question == "momo_variant" else "chowmein"
