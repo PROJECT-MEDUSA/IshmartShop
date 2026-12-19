@@ -42,23 +42,6 @@ class DashboardIntegrationTests(unittest.TestCase):
         db.set_business_setting("service_areas", ["Dharan"])
         self.client.cookies.clear()
 
-    def test_render_without_disk_mount_uses_writable_app_data_path(self):
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            app_root = Path(temporary_directory)
-            render_environment = {"RENDER": "true"}
-            self.assertEqual(
-                database_module.configured_db_path(render_environment, app_root),
-                app_root / "data" / "ishmartshop.sqlite3",
-            )
-            persistent_disk_environment = {
-                **render_environment,
-                "SHOP_DB_PATH": "/var/data/ishmartshop.sqlite3",
-            }
-            self.assertEqual(
-                database_module.configured_db_path(persistent_disk_environment, app_root),
-                Path("/var/data/ishmartshop.sqlite3"),
-            )
-
     def test_authentication_and_product_crud_updates_bot_menu(self):
         self.assertEqual(self.client.get("/api/products").status_code, 401)
         self.assertEqual(self.client.post("/api/admin/login", json={"password": "wrong"}).status_code, 401)

@@ -511,6 +511,14 @@ class MongoDatabase:
             data["items"].append(item)
         return data
 
+    def list_customer_orders(self, chat_id, limit=10):
+        value = str(chat_id or "").strip()
+        phone = normalize_phone(value.split("@", 1)[0])
+        rows = self.collection("orders").find({
+            "$or": [{"customer_chat_id": value}, {"customer_phone": phone}],
+        }).sort("created_at", -1).limit(max(1, min(int(limit), 20)))
+        return [order for row in rows if (order := self.get_order(row["order_id"]))]
+
     def get_status_history(self, order_id):
         order = self.collection("orders").find_one({"order_id": order_id})
         if not order:

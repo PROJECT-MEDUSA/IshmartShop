@@ -495,6 +495,16 @@ class Database:
             if own:
                 db.close()
 
+    def list_customer_orders(self, chat_id, limit=10):
+        value = str(chat_id or "").strip()
+        phone = normalize_phone(value.split("@", 1)[0])
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT order_id FROM orders WHERE customer_chat_id=? OR customer_phone=? ORDER BY created_at DESC LIMIT ?",
+                (value, phone, max(1, min(int(limit), 20))),
+            ).fetchall()
+        return [order for row in rows if (order := self.get_order(row["order_id"]))]
+
     def mark_notification_sent(self, order_id, sent):
         with self.connection() as db:
             db.execute("UPDATE orders SET notification_sent=?, updated_at=? WHERE order_id=?", (int(bool(sent)), utc_now(), order_id))

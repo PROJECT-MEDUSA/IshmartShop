@@ -44,7 +44,7 @@ from admin_auth import (
 from commerce import (
     Cart,
     _verified_sender_phone,
-    apply_extracted_intent,
+    apply_conversation_plan,
     classify_customer_intent,
     format_owner_notification,
     menu_text,
@@ -68,40 +68,88 @@ owner_pairing_attempts: dict[str, list[float]] = {}
 owner_lid_cache: dict[str, dict] = {}
 
 
+CONVERSATION_PLAN_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "intent": {
+            "type": "STRING",
+            "enum": ["greeting", "small_talk", "menu", "availability", "add", "set_quantity", "remove", "replace", "exclude", "order_all", "undo", "clear", "cart", "total", "checkout", "customize", "note", "order_status", "clarify", "reply", "unknown"],
+        },
+        "operations": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": {"type": "STRING", "enum": ["add", "set_quantity", "remove", "replace", "exclude", "order_all", "undo", "clear", "note", "customize", "add_extra", "availability"]},
+                    "product": {"type": "STRING"},
+                    "target": {"type": "STRING"},
+                    "quantity": {"type": "INTEGER", "nullable": True},
+                    "note": {"type": "STRING"},
+                },
+                "required": ["action", "product", "target", "quantity", "note"],
+            },
+        },
+        "reply": {"type": "STRING"},
+        "clarification": {"type": "STRING"},
+    },
+    "required": ["intent", "operations", "reply", "clarification"],
+}
+
+
 def ask_ai(text: str, cart: Cart) -> dict:
     if client is None:
         return {"intent": "unknown"}
 
-    prompt = f"""
-You extract customer intent for IshmartShop. Return only JSON with this shape:
-{{"intent":"add|set_quantity|remove|cart|total|checkout|unknown|reply",
-  "items":[{{"product":"exact menu product name","quantity":1}}], "reply":"short text"}}
-The live database menu below is the only source of truth for products and prices. Never
-invent a product, availability, alternative, price, customer detail, or cart content. Do not
-answer menu availability from memory; use an intent and let Python validate it. Distinguish
-adding/removing/changing an item, availability questions, viewing the existing cart, asking
-for its total, checkout, confirmation, and general requests. Unconfigured requests such as
-sauce, cheese, spice level, or packaging are not paid add-ons: classify them as unknown and
-let Python preserve them as notes. Never claim an item was added or an order was confirmed.
-Python validates all menu choices, reads the persisted cart, collects checkout details, and
-alone can confirm an order. Understand English, Romanized Nepali, Nepali script, mixed
-language, and typos. If unsure, choose unknown or ask one short clarification question.
+        history = cart.conversation_history[-12:]
+        products = db.list_products(include_archived=False)
+        menu = [{"name": product["name"], "aliases": product.get("aliases", []), "price": product["price"], "available": bool(product.get("available"))} for product in products]
+        options = db.list_customizations(include_unavailable=False) if hasattr(db, "list_customizations") else []
+        configured_addons = [{"name": option["name"], "price": option.get("price")} for option in options]
+        recent_orders = db.list_customer_orders(cart.customer_chat_id, limit=3) if cart.customer_chat_id and hasattr(db, "list_customer_orders") else []
+        order_context = [
+            {"order_id": order.get("order_id"), "status": order.get("status"),
+             "items": [{"name": item.get("name") or item.get("product_name"), "quantity": item.get("quantity")} for item in order.get("items", [])]}
+            for order in recent_orders
+        ]
+        prompt = f"""
+You interpret a customer's conversation with IshmartShop. Return JSON matching the supplied schema.
+Understand English, Nepali, Romanized Nepali, mixed language, informal speech, typos, short replies,
+corrections, exclusions, and references to prior turns. Interpret intent in context, not by isolated
+keywords. The conversation messages are ordered oldest to newest; the last entry is the current message.
 
+Plan rules:
+- Propose operations only. Python validates the live menu, quantities, availability and all mutations.
+- Product labels in operations should be copied from the live catalog's canonical name. Never invent products or prices.
+- Use set_quantity when correcting/replacing a quantity; do not add a correction on top of the old quantity.
+- For an omitted quantity, set quantity to null so Python asks only for that missing value.
+- Use replace with product=new canonical name, target=old canonical name, and quantity if stated.
+- For "all except" requests, emit exclude operations first, then order_all. Never include excluded items.
+- Use add_extra only when the exact extra is in configured_addons. Put unconfigured preferences in a note operation.
+- Do not claim an operation happened, an order was placed, a price, or policy unless the backend context provides it.
+- For unsupported shop information, leave reply empty and ask one concise clarification rather than inventing.
+- Keep reply and clarification natural and brief. Empty operations are appropriate for questions and conversation.
+
+Recent conversation: {json.dumps(history, ensure_ascii=False)}
 Current message: {text}
-Workflow state: {cart.state}
+Cart: {json.dumps(cart.items, ensure_ascii=False)}
+Excluded products: {json.dumps(cart.excluded_products, ensure_ascii=False)}
 Pending question: {cart.pending_question or 'none'}
-Cart items (persisted Python state): {json.dumps(cart.items, ensure_ascii=False)}
-Customer details: name={cart.customer_name!r}, phone={cart.customer_phone!r}, address={cart.address!r}
-General note: {cart.general_note or 'none'}
-Paid configured add-ons: {json.dumps({name: data.get('selected_extras', []) for name, data in cart.item_customizations.items()}, ensure_ascii=False)}
-Menu:
-{menu_text()}
+Last selected item: {cart.last_item or 'none'}
+Customer details: name={cart.customer_name!r}, contact={cart.customer_phone!r}, address={cart.address!r}
+Cart notes: general={cart.general_note!r}, special={cart.special_instructions!r}
+Configured paid add-ons: {json.dumps(configured_addons, ensure_ascii=False)}
+This sender's recent orders: {json.dumps(order_context, ensure_ascii=False)}
+Live available menu: {json.dumps(menu, ensure_ascii=False)}
 """
     try:
         response = client.models.generate_content(
             model=MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=CONVERSATION_PLAN_SCHEMA,
+                temperature=0.2,
+            ),
         )
         return json.loads(response.text or "{}")
     except Exception as error:
@@ -250,19 +298,21 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
             return
     else:
         cart = Cart.load(db, chat_id)
+    cart.customer_chat_id = chat_id
     if customer_name and not cart.customer_name:
         cart.customer_name = customer_name
+    cart.remember("user", text)
     answer, action = process_customer_message(cart, text, db, chat_id)
 
     if answer is None and action is None:
-        extracted = await asyncio.to_thread(ask_ai, text, cart)
-        if extracted.get("intent") == "reply":
-            if classify_customer_intent(text, db)["intent"] == "UNAVAILABLE_ITEM":
-                answer = "Maaf garnuhola, yo item menu ma available chaina. Menu bata available item choose garnuhola."
-            else:
-                answer = str(extracted.get("reply", ""))[:500] or "Ali clear bhayena hajur. Menu item, quantity, cart, total, or checkout bare sodhnuhola."
-        else:
-            answer, action = apply_extracted_intent(cart, extracted, db)
+        try:
+            plan = await asyncio.wait_for(asyncio.to_thread(ask_ai, text, cart), timeout=12)
+            answer, action = apply_conversation_plan(cart, plan, db)
+        except asyncio.TimeoutError:
+            answer = "Maaf garnuhola, message bujhna dhilo bhayo. Menu item ra quantity feri pathaunu hola."
+        except Exception as error:
+            print("Conversation planning failed:", type(error).__name__)
+            answer = "Ali clear bhayena hajur. Kun item chahiyo wa ke sodhna chahanu bhayo?"
 
     if action == "confirm":
         cart.confirmation_key = hashlib.sha256(
@@ -301,6 +351,8 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
         f"{chat_id}:{cart.summary(database=db, include_customer=True)}".encode("utf-8")
     ).hexdigest()
 
+    if answer:
+        cart.remember("assistant", answer)
     cart.save(db, chat_id)
 
     if answer:

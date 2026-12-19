@@ -1,4 +1,5 @@
 import re
+from copy import deepcopy
 from difflib import SequenceMatcher
 
 from database import db, normalize_phone
@@ -86,6 +87,10 @@ class Cart:
         self.item_customizations = {}
         self.general_note = ""
         self.confirmation_key = ""
+        self.customer_chat_id = ""
+        self.conversation_history = []
+        self.excluded_products = []
+        self.last_change_snapshot = None
 
     @classmethod
     def from_dict(cls, state):
@@ -97,6 +102,14 @@ class Cart:
         if cart.state not in WORKFLOW_STATES:
             cart.state = "browsing"
         cart.awaiting_confirmation = cart.state == "awaiting_customer_confirmation"
+        cart.conversation_history = [
+            {"role": str(turn.get("role", "")), "text": str(turn.get("text", ""))[:1000]}
+            for turn in (cart.conversation_history or [])[-12:]
+            if isinstance(turn, dict) and turn.get("role") in {"user", "assistant"}
+        ]
+        cart.excluded_products = list(dict.fromkeys(
+            str(name) for name in (cart.excluded_products or []) if isinstance(name, str)
+        ))
         return cart
 
     def to_dict(self):
@@ -120,6 +133,10 @@ class Cart:
             "item_customizations": self.item_customizations,
             "general_note": self.general_note,
             "confirmation_key": self.confirmation_key,
+            "customer_chat_id": self.customer_chat_id,
+            "conversation_history": self.conversation_history[-12:],
+            "excluded_products": self.excluded_products,
+            "last_change_snapshot": self.last_change_snapshot,
         }
 
     @classmethod
@@ -130,13 +147,29 @@ class Cart:
     def save(self, repository, chat_id):
         repository.save_customer_cart(customer_identity(chat_id), self.to_dict())
 
+    def remember(self, role, text):
+        if role in {"user", "assistant"} and str(text or "").strip():
+            self.conversation_history.append({"role": role, "text": str(text).strip()[:1000]})
+            self.conversation_history = self.conversation_history[-12:]
+
+    def _snapshot(self):
+        self.last_change_snapshot = {
+            "items": deepcopy(self.items),
+            "item_customizations": deepcopy(self.item_customizations),
+            "excluded_products": list(self.excluded_products),
+            "general_note": self.general_note,
+        }
+
     def add(self, item, quantity=1):
+        self._snapshot()
         name = item["name"]
         self.items[name] = self.items.get(name, 0) + quantity
+        self.excluded_products = [name for name in self.excluded_products if name != item["name"]]
         self.last_item = name
         self._changed()
 
     def set_quantity(self, item, quantity):
+        self._snapshot()
         if quantity <= 0:
             self.items.pop(item["name"], None)
             self.item_customizations.pop(item["name"], None)
@@ -146,6 +179,7 @@ class Cart:
         self._changed()
 
     def remove(self, item):
+        self._snapshot()
         self.items.pop(item["name"], None)
         self.item_customizations.pop(item["name"], None)
         self.last_item = item["name"]
@@ -157,6 +191,7 @@ class Cart:
         self.pending_question = ""
 
     def clear(self, state="cancelled"):
+        self._snapshot()
         self.items.clear()
         self.delivery = "Not specified"
         self.fulfillment_confirmed = False
@@ -171,6 +206,22 @@ class Cart:
         self.last_item = ""
         self.item_customizations.clear()
         self.general_note = ""
+        self.excluded_products = []
+
+    def undo(self):
+        if not isinstance(self.last_change_snapshot, dict):
+            return False
+        snapshot = self.last_change_snapshot
+        self.items = deepcopy(snapshot.get("items", {}))
+        self.item_customizations = deepcopy(snapshot.get("item_customizations", {}))
+        self.excluded_products = list(snapshot.get("excluded_products", []))
+        self.general_note = str(snapshot.get("general_note", ""))
+        self.last_change_snapshot = None
+        self.state = "adding_items" if self.items else "browsing"
+        self.pending_question = ""
+        self.pending_items = []
+        self.awaiting_confirmation = False
+        return True
 
     def total(self, items=None, database=None):
         products = items if items is not None else current_products(database)
@@ -538,6 +589,8 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
     stripped = text.strip()
     normalized = stripped.casefold()
     items = current_products(repository)
+    if sender_phone:
+        cart.customer_chat_id = str(sender_phone)
     if sender_phone and not cart.customer_phone:
         cart.customer_phone = _verified_sender_phone(sender_phone)
 
@@ -558,6 +611,13 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
 
     if _matches(r"\b(total|kati bhayo|kati bho|kati cha|bill|jamma)\b|जम्मा|कति", normalized):
         return (f"Tapai ko current total NPR {cart.total(items, repository)} ho." if cart.items else "Your cart is empty."), None
+
+    if _matches(r"\b(order status|status of (?:my )?order|order.*(?:confirm|status)|(?:confirm|confirmed).*order|mero order.*(?:confirm|status))\b|मेरो अर्डर.*(?:पुष्टि|स्थिति)", normalized):
+        orders = repository.list_customer_orders(cart.customer_chat_id) if cart.customer_chat_id and hasattr(repository, "list_customer_orders") else []
+        if not orders:
+            return "Yo WhatsApp bata purano order bhetiyena hajur.", None
+        latest = orders[0]
+        return f"Tapai ko latest order {latest['order_id']} ko status: {latest['status']}.", None
 
     if _matches(r"\b(what have i ordered|what is in my cart|my cart|cart|mero order|order ma|order dekha|k k bhayo|k k cha|summary)\b|मेरो अर्डर|के के", normalized):
         return cart.summary(items, repository), None
@@ -600,6 +660,9 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         if product:
             cart.add(product, quantity)
             return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items, repository)}", None
+
+    if re.search(r"\b(actually|instead|rather|except|excluding|bahek|order all|everything|undo|replace|only|paila ko order|arko item)\b|बाहेक|अर्को", normalized):
+        return None, None
 
     if _matches(r"\b(pickup|takeaway|take away)\b", normalized):
         cart.delivery = "Pickup"
@@ -865,6 +928,279 @@ def format_owner_notification(order: dict) -> str:
     ])
 
 
+def _resolve_plan_product(label, products):
+    candidate = re.sub(r"[^\w\u0900-\u097f]+", " ", str(label or "").casefold()).strip()
+    if not candidate:
+        return None, []
+    exact = []
+    scored = []
+    for product in products:
+        names = [product["name"], *product.get("aliases", [])]
+        normalized_names = [re.sub(r"[^\w\u0900-\u097f]+", " ", str(name).casefold()).strip() for name in names]
+        if candidate in normalized_names:
+            exact.append(product)
+            continue
+        score = max((SequenceMatcher(None, candidate, name).ratio() for name in normalized_names), default=0)
+        scored.append((score, product))
+    if len(exact) == 1:
+        return exact[0], []
+    if len(exact) > 1:
+        return None, exact
+    scored.sort(key=lambda result: result[0], reverse=True)
+    if scored and scored[0][0] >= 0.82:
+        if len(scored) > 1 and scored[0][0] - scored[1][0] < 0.06:
+            return None, [item for score, item in scored[:3] if scored[0][0] - score < 0.06]
+        return scored[0][1], []
+    return None, [item for score, item in scored[:3] if score >= 0.5]
+
+
+def apply_conversation_plan(cart, plan, database=None):
+    """Validate model-proposed actions against live commerce data before changing a cart."""
+    repository = database or db
+    products = current_products(repository)
+    catalog = [product for product in repository.list_products(include_archived=False) if not product.get("archived")]
+    if not isinstance(plan, dict):
+        return "Ali clear bhayena hajur. Menu bata item ko naam ra quantity pathaunu hola.", None
+
+    intent = str(plan.get("intent", "unknown")).strip().casefold()
+    operations = plan.get("operations", [])
+    if not isinstance(operations, list):
+        operations = []
+    if not operations and isinstance(plan.get("items"), list):
+        legacy_action = {"add": "add", "set_quantity": "set_quantity", "remove": "remove"}.get(intent, "")
+        operations = [
+            {"action": legacy_action, "product": entry.get("product", ""), "quantity": entry.get("quantity")}
+            for entry in plan["items"] if isinstance(entry, dict)
+        ]
+
+    if intent in {"menu", "menu_request"}:
+        return menu_text(repository), None
+    if intent in {"cart", "show_cart"}:
+        return cart.summary(products, repository), None
+    if intent in {"total", "price_total"}:
+        return (f"Tapai ko current total NPR {cart.total(products, repository)} ho." if cart.items else "Your cart is empty."), None
+    if intent in {"checkout", "place_order"}:
+        return process_customer_message(cart, "checkout", repository)
+    if intent in {"order_status", "repeat_order"}:
+        orders = repository.list_customer_orders(cart.customer_chat_id) if cart.customer_chat_id and hasattr(repository, "list_customer_orders") else []
+        if not orders:
+            return "Yo WhatsApp bata purano order bhetiyena hajur. Current menu bata order suru garna saknuhunchha.", None
+        latest = orders[0]
+        if intent == "order_status":
+            return f"Tapai ko latest order {latest['order_id']} ko status: {latest['status']}.", None
+        if cart.items:
+            return "Pahila current cart confirm garne wa clear garne? Purano order aile replace gareko chaina.", None
+        restored = {}
+        restored_customizations = {}
+        for entry in latest.get("items", []):
+            name = entry.get("name") or entry.get("product_name")
+            product = next((item for item in products if item["name"] == name), None)
+            if product:
+                restored[name] = min(99, max(1, int(entry.get("quantity", 1))))
+                restored_customizations[name] = {
+                    "selected_extras": list(entry.get("selected_extras", [])),
+                    "removed_ingredients": list(entry.get("removed_ingredients", [])),
+                    "preparation_preferences": list(entry.get("preparation_preferences", [])),
+                    "packaging_preferences": list(entry.get("packaging_preferences", [])),
+                    "special_instructions": str(entry.get("special_instructions", "")),
+                }
+        if not restored:
+            return "Purano order ka item aile available chainan. Current menu herera naya order banauna saknuhunchha.", None
+        cart._snapshot()
+        cart.items = restored
+        cart.item_customizations = restored_customizations
+        cart.general_note = str(latest.get("general_note", ""))
+        cart.special_instructions = str(latest.get("special_instructions", ""))
+        cart.last_item = next(reversed(restored))
+        cart.state = "adding_items"
+        cart.pending_question = ""
+        cart.awaiting_confirmation = False
+        cart.excluded_products = []
+        return "Purano order ko available items cart ma haleko chhu. Check garnuhos:\n" + cart.summary(products, repository), None
+    if intent in {"clear", "clear_cart"}:
+        cart.clear("browsing")
+        return "Cart empty gare. Aru kehi chahinchha hajur?", None
+    if intent == "undo" or any(isinstance(op, dict) and op.get("action") == "undo" for op in operations):
+        if not cart.undo():
+            return "Undo garna agadi ko cart change bhetiyena hajur.", None
+        return "Agadi ko cart change undo gare:\n" + cart.summary(products, repository), None
+
+    allowed = {"add", "set_quantity", "remove", "exclude", "replace", "order_all", "note", "customize", "add_extra", "availability"}
+    validated = []
+    unresolved = []
+    has_unresolved = False
+    unavailable = []
+    for operation in operations:
+        if not isinstance(operation, dict):
+            return "Request bujhina hajur. Ferि ekchoti bhannuhola.", None
+        action = str(operation.get("action", "")).casefold()
+        if action not in allowed:
+            return str(plan.get("clarification") or plan.get("reply") or "Ke change garnu parne ho, ali clear bhannuhola?"), None
+        if action in {"note", "clear"}:
+            validated.append((action, operation, None, None))
+            continue
+        if action == "order_all":
+            try:
+                quantity = int(operation.get("quantity") or 1)
+            except (TypeError, ValueError):
+                return "Quantity kati ho bhanera bujhina hajur. 1 dekhi 99 samma bhannuhola.", None
+            if not 1 <= quantity <= 99:
+                return "Quantity 1 dekhi 99 samma hunuparcha.", None
+            validated.append((action, operation, None, quantity))
+            continue
+        if action == "customize":
+            label = str(operation.get("product", "")).strip()
+            if not label:
+                validated.append((action, operation, None, None))
+                continue
+            product, alternatives = _resolve_plan_product(label, products)
+            if not product:
+                has_unresolved = True
+                unresolved.extend(alternatives)
+                continue
+            validated.append((action, operation, product, None))
+            continue
+        if action == "availability":
+            product, alternatives = _resolve_plan_product(operation.get("product", ""), catalog)
+            if not product:
+                has_unresolved = True
+                unresolved.extend(alternatives)
+                continue
+            validated.append((action, operation, product, None))
+            continue
+        if action == "add_extra":
+            validated.append((action, operation, None, None))
+            continue
+
+        product, alternatives = _resolve_plan_product(operation.get("product", ""), products)
+        if not product and not operation.get("product") and cart.last_item in cart.items and action in {"set_quantity", "remove"}:
+            product = next((item for item in products if item["name"] == cart.last_item), None)
+        if not product:
+            catalog_match, _ = _resolve_plan_product(operation.get("product", ""), catalog)
+            if catalog_match and not catalog_match.get("available", True):
+                unavailable.append(catalog_match)
+                continue
+            has_unresolved = True
+            unresolved.extend(alternatives)
+            continue
+        quantity = operation.get("quantity")
+        if action == "replace":
+            target, target_alternatives = _resolve_plan_product(operation.get("target", ""), products)
+            if not target:
+                has_unresolved = True
+                unresolved.extend(target_alternatives)
+                continue
+            if quantity is None:
+                quantity = cart.items.get(target["name"], 1)
+        if action in {"add", "set_quantity", "replace", "order_all"}:
+            if quantity is None:
+                validated.append((action, operation, product, None))
+                continue
+            try:
+                quantity = int(quantity)
+            except (TypeError, ValueError):
+                return "Quantity kati ho bhanera bujhina hajur. 1 dekhi 99 samma bhannuhola.", None
+            if not 1 <= quantity <= 99:
+                return "Quantity 1 dekhi 99 samma hunuparcha.", None
+        validated.append((action, operation, product, quantity))
+
+    if unavailable:
+        names = ", ".join(dict.fromkeys(item["name"] for item in unavailable))
+        alternatives = ", ".join(item["name"] for item in products[:5])
+        return f"Maaf garnuhola, {names} ahile available chaina. Available items: {alternatives}.", None
+    if has_unresolved:
+        choices = ", ".join(dict.fromkeys(item["name"] for item in unresolved))
+        if choices:
+            return f"Kun menu item bhannubhayeko? {choices} madhye kun ho hajur?", None
+        return "Yo menu item bhetiyena hajur. Menu bata exact item choose garnuhola.", None
+
+    availability_ops = [row for row in validated if row[0] == "availability"]
+    if availability_ops:
+        if len(validated) != len(availability_ops):
+            return "Availability ko question ra cart change eutai message ma aayo. Kun item pahila herne?", None
+        answers = []
+        for _action, _operation, product, _quantity in availability_ops:
+            if product.get("available", True):
+                answers.append(f"Ho, {product['name']} available cha. NPR {product['price']} ho.")
+            else:
+                answers.append(f"Maaf garnuhola, {product['name']} ahile available chaina.")
+        return " ".join(answers), None
+
+    missing = [
+        {"name": product["name"], "quantity": None, "action": action}
+        for action, _operation, product, quantity in validated
+        if action in {"add", "set_quantity", "replace"} and quantity is None and product
+    ]
+    if missing:
+        for entry, (action, operation, product, quantity) in zip(missing, [row for row in validated if row[0] in {"add", "set_quantity", "replace"} and row[3] is None]):
+            entry["action"] = action
+            entry["target"] = operation.get("target", "")
+        cart.pending_items = missing
+        cart.pending_question = "item_quantity"
+        cart.state = "adding_items"
+        return f"{missing[0]['name']} kati plate chahinchha hajur?", None
+
+    cart._snapshot()
+    plan_snapshot = deepcopy(cart.last_change_snapshot)
+    for action, operation, product, quantity in validated:
+        if action == "note":
+            note = str(operation.get("note", "")).strip()
+            if note:
+                _append_general_note(cart, note)
+        elif action == "order_all":
+            cart._snapshot()
+            quantity = int(operation.get("quantity") or 1)
+            if not 1 <= quantity <= 99:
+                return "Quantity 1 dekhi 99 samma hunuparcha.", None
+            cart.items = {item["name"]: quantity for item in products if item["name"] not in cart.excluded_products}
+            cart.item_customizations = {name: data for name, data in cart.item_customizations.items() if name in cart.items}
+            cart.state = "adding_items" if cart.items else "browsing"
+            cart.awaiting_confirmation = False
+        elif action == "exclude":
+            if product["name"] not in cart.excluded_products:
+                cart.excluded_products.append(product["name"])
+            cart.items.pop(product["name"], None)
+            cart.item_customizations.pop(product["name"], None)
+            cart.last_item = product["name"]
+            cart._changed()
+        elif action == "replace":
+            target, _ = _resolve_plan_product(operation.get("target", ""), products)
+            cart.remove(target)
+            cart.add(product, quantity)
+        elif action == "add":
+            cart.add(product, quantity)
+        elif action == "set_quantity":
+            cart.set_quantity(product, quantity)
+        elif action == "remove":
+            cart.remove(product)
+        elif action in {"customize", "add_extra"}:
+            label = str(operation.get("note", operation.get("product", ""))).strip()
+            option = next((entry for entry in repository.list_customizations(include_unavailable=False)
+                           if label.casefold() == str(entry["name"]).casefold()), None) if hasattr(repository, "list_customizations") else None
+            target = product if action == "customize" and product else next((item for item in products if item["name"] == cart.last_item), None)
+            if action == "add_extra" and option and option.get("price") is not None and target and target["name"] in cart.items:
+                custom = _ensure_item_customization(cart, target["name"])
+                custom["selected_extras"] = list(dict.fromkeys([*custom["selected_extras"], option["name"]]))
+            elif action == "customize" and target and target["name"] in cart.items:
+                custom = _ensure_item_customization(cart, target["name"])
+                existing = str(custom.get("special_instructions", "")).strip()
+                custom["special_instructions"] = "; ".join(part for part in (existing, label) if part)[:1000]
+            else:
+                _append_general_note(cart, label or str(plan.get("reply", "")).strip())
+
+    if validated:
+        cart.last_change_snapshot = plan_snapshot
+    if validated:
+        return "Huss hajur, cart update bhayo:\n" + cart.summary(products, repository), None
+    clarification = str(plan.get("clarification", "")).strip()
+    if clarification:
+        return clarification[:500], None
+    reply = str(plan.get("reply", "")).strip()
+    if intent in {"greeting", "small_talk", "availability", "question", "reply", "order_status"} and reply:
+        return reply[:500], None
+    return "Ali clear bhayena hajur. Kun item chahiyo, ke sodhna chahanu bhayo?", None
+
+
 def normalize_nepal_phone(phone: str) -> str:
     return normalize_phone(phone)
 
@@ -940,7 +1276,7 @@ def classify_customer_intent(text: str, database=None):
 
     request_context = (
         ORDER_REQUEST_PATTERN.search(normalized)
-        or re.search(r"\b(cha|chha|pauxa|paucha|available|chahiyo|chahincha)\b|\?$", normalized)
+        or re.search(r"\b(cha|chha|pauxa|paucha|available|chahiyo|chahincha)\b", normalized)
     )
     if not request_context:
         return {"intent": "UNCLEAR_ITEM", "product": ""}
@@ -955,6 +1291,8 @@ def classify_customer_intent(text: str, database=None):
         if match:
             candidate = re.sub(r"\b(?:please|pls|dai|didi|sir|mam|hajur|euta|dui|tin|plate|piece|packet)\b", " ", match.group(1), flags=re.I)
             candidate = re.sub(r"\s+", " ", candidate).strip(" -")
+            if re.search(r"\b(help|something|anything|advice|idea|story|joke|deciding|earlier|tonight)\b", candidate, re.I):
+                return {"intent": "UNCLEAR_ITEM", "product": ""}
             if len(candidate) >= 3:
                 return {"intent": "UNAVAILABLE_ITEM", "product": candidate[:50]}
 

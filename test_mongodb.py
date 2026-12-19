@@ -48,6 +48,10 @@ class MemoryCursor:
             self.rows.sort(key=lambda row: row.get(field, ""), reverse=order < 0)
         return self
 
+    def limit(self, count):
+        self.rows = self.rows[:count]
+        return self
+
     def __iter__(self):
         return iter(self.rows)
 
