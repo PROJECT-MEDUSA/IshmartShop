@@ -317,10 +317,17 @@ class Database:
         phone = normalize_phone(customer_phone)
         if not cart.items:
             raise ValueError("Cannot confirm an empty cart")
-        if not customer_name.strip() or not phone:
-            raise ValueError("Customer name and contact number are required")
-        if cart.delivery == "Delivery" and (not cart.address.strip() or not cart.address_validated):
-            raise ValueError("A validated delivery address is required")
+        name_parts = re.findall(r"[A-Za-z\u0900-\u097f]+", str(customer_name or ""))
+        if len(name_parts) < 2 or not cart.customer_name or len(re.findall(r"[A-Za-z\u0900-\u097f]+", cart.customer_name)) < 2:
+            raise ValueError("Customer full name is required")
+        if not phone or phone != normalize_phone(cart.customer_phone) or not cart.contact_confirmed:
+            raise ValueError("A customer-provided or verified and confirmed contact number is required")
+        if not cart.fulfillment_confirmed:
+            raise ValueError("Delivery or pickup preference is required")
+        if not cart.address.strip() or not cart.address_validated:
+            raise ValueError("A specific customer location or address is required")
+        if cart.delivery == "Delivery" and not re.search(r"धरान|\bdharan\b", cart.address, re.I):
+            raise ValueError("Delivery is currently available only within Dharan")
         now = utc_now()
         with self.connection() as db:
             db.execute("INSERT INTO customers(phone, name, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE customers.name END, updated_at=excluded.updated_at",

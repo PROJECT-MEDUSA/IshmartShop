@@ -60,6 +60,7 @@ class Cart:
         self.state = "browsing"
         self.pending_question = ""
         self.pending_quantity = 0
+        self.pending_items = []
         self.awaiting_confirmation = False
         self.last_item = ""
 
@@ -90,6 +91,7 @@ class Cart:
             "state": self.state,
             "pending_question": self.pending_question,
             "pending_quantity": self.pending_quantity,
+            "pending_items": self.pending_items,
             "awaiting_confirmation": self.awaiting_confirmation,
             "last_item": self.last_item,
         }
@@ -136,6 +138,7 @@ class Cart:
         self.special_instructions = ""
         self.state = state
         self.pending_question = ""
+        self.pending_items = []
         self.awaiting_confirmation = False
         self.last_item = ""
 
@@ -227,6 +230,10 @@ def extract_quantity(text: str) -> int:
 
 
 def _quantities_for_mentions(text, mentions):
+    return [quantity for quantity, _explicit in _quantity_details_for_mentions(text, mentions)]
+
+
+def _quantity_details_for_mentions(text, mentions):
     quantities = []
     previous_end = 0
     for index, (start, end, _item) in enumerate(mentions):
@@ -235,7 +242,7 @@ def _quantities_for_mentions(text, mentions):
         if not quantity_tokens:
             next_start = mentions[index + 1][0] if index + 1 < len(mentions) else len(text)
             quantity_tokens = _quantity_tokens(text[end:next_start])
-        quantities.append(quantity_tokens[-1][0] if quantity_tokens else 1)
+        quantities.append((quantity_tokens[-1][0] if quantity_tokens else 1, bool(quantity_tokens)))
         previous_end = end
     return quantities
 
@@ -387,6 +394,31 @@ def _handle_pending_answer(cart, text, repository):
             cart.contact_confirmed = True
         cart.pending_question = ""
         return _next_checkout_question(cart, repository)
+    if pending == "item_quantity":
+        quantity_tokens = _quantity_tokens(answer)
+        if not quantity_tokens or not 1 <= quantity_tokens[-1][0] <= 99:
+            return "Kati ota chahinchha hajur? 1 dekhi 99 samma quantity dinu hola."
+        missing = next((entry for entry in cart.pending_items if entry["quantity"] is None), None)
+        if not missing:
+            cart.pending_question = ""
+            cart.pending_items = []
+            return "Kun item ko quantity sodheko ho bhanera clear bhayena. Item ra quantity feri pathaunu hola."
+        missing["quantity"] = quantity_tokens[-1][0]
+        next_missing = next((entry for entry in cart.pending_items if entry["quantity"] is None), None)
+        if next_missing:
+            return f"{next_missing['name']} kati ota chahinchha hajur?"
+        pending_items = cart.pending_items
+        cart.pending_items = []
+        cart.pending_question = ""
+        for entry in pending_items:
+            product = next((item for item in current_products(repository) if item["name"] == entry["name"]), None)
+            if not product:
+                continue
+            if entry["action"] == "set_quantity":
+                cart.set_quantity(product, entry["quantity"])
+            else:
+                cart.add(product, entry["quantity"])
+        return "Huss, cart update bhayo:\n" + cart.summary(database=repository)
     if pending == "fulfillment":
         if _matches(r"\b(pickup|takeaway|take away)\b", answer):
             cart.delivery = "Pickup"
@@ -557,16 +589,29 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         return f"Ho, {product['name']} available cha. NPR {product['price']} ho. Order garnu huncha?", None
 
     if mentions:
-        quantities = _quantities_for_mentions(stripped, mentions)
+        quantity_details = _quantity_details_for_mentions(stripped, mentions)
+        quantities = [quantity for quantity, _explicit in quantity_details]
+        set_quantity = _matches(r"\b(set|change|quantity|qty|parivartan|banaideu|make it|to)\b", normalized)
+        removing = _matches(r"\b(remove|delete|minus|hata|hataideu|nikal)\b|हटाउ", normalized)
+        missing_quantity = not removing and any(not explicit for _quantity, explicit in quantity_details)
+        if missing_quantity:
+            action = "set_quantity" if set_quantity else "add"
+            cart.pending_items = [
+                {"name": product["name"], "quantity": quantity if explicit else None, "action": action}
+                for (_start, _end, product), (quantity, explicit) in zip(mentions, quantity_details)
+            ]
+            cart.pending_question = "item_quantity"
+            cart.state = "adding_items"
+            first_missing = next(entry for entry in cart.pending_items if entry["quantity"] is None)
+            return f"{first_missing['name']} ko quantity kati chahinchha hajur?", None
         if any(quantity <= 0 or quantity > 99 for quantity in quantities):
             return "Quantity 1 dekhi 99 samma hunuparcha. Kati ota chahinchha?", None
-        if _matches(r"\b(remove|delete|minus|hata|hataideu|nikal)\b|हटाउ", normalized):
+        if removing:
             removed = []
             for _start, _end, product in mentions:
                 cart.remove(product)
                 removed.append(product["name"])
             return f"{', '.join(removed)} cart bata hataiyo.\n{cart.summary(items)}", None
-        set_quantity = _matches(r"\b(set|change|quantity|qty|parivartan|banaideu|make it|to)\b", normalized)
         changed = []
         for (_start, _end, product), quantity in zip(mentions, quantities):
             if set_quantity and product["name"] in cart.items:
@@ -637,6 +682,11 @@ def apply_extracted_intent(cart, intent, database=None):
         product = next((item for item in items if label == item["name"].casefold() or any(label == str(alias).casefold() for alias in item.get("aliases", []))), None)
         if not product:
             return f"{entry.get('product', 'Yo item')} menu ma bhetiyena. Kun item bhannubhayeko?", None
+        if "quantity" not in entry:
+            cart.pending_items = [{"name": product["name"], "quantity": None, "action": action}]
+            cart.pending_question = "item_quantity"
+            cart.state = "adding_items"
+            return f"{product['name']} ko quantity kati chahinchha hajur?", None
         try:
             quantity = int(entry.get("quantity", 1))
         except (TypeError, ValueError):

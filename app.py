@@ -65,8 +65,10 @@ You extract customer intent for IshmartShop. Return only JSON with this shape:
 {{"intent":"add|set_quantity|remove|cart|total|checkout|unknown|reply",
   "items":[{{"product":"exact menu product name","quantity":1}}], "reply":"short text"}}
 Use only products and prices in the menu below. Never claim an item was added, an order was
-confirmed, or a cart is empty. Python validates and applies all changes. Understand English,
-Romanized Nepali, Nepali script, mixed language, and typos. If unsure, choose unknown.
+confirmed, a phone number/address was provided, or a cart is empty. Never invent customer
+details. Python validates and applies all changes; only Python can confirm an order.
+Understand English, Romanized Nepali, Nepali script, mixed language, and typos. If unsure,
+choose unknown or ask one short clarification question.
 
 Current message: {text}
 Workflow state: {cart.state}
@@ -124,7 +126,7 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
 
     if action == "confirm":
         try:
-            order = db.create_order(cart, cart.customer_phone or chat_id, cart.customer_name)
+            order = db.create_order(cart, cart.customer_phone, cart.customer_name)
         except (ValueError, sqlite3.IntegrityError) as exc:
             answer = f"Order confirm garna sakiyena: {exc}. Details milayera feri try garnuhos."
             action = None
@@ -169,7 +171,7 @@ async def admin_session(request: Request):
 @app.get("/api/business-settings")
 async def business_settings_api(request: Request):
     require_admin(request)
-    return {"service_areas": db.get_business_setting("service_areas", ["Dharan"])}
+    return {"service_areas": ["Dharan"]}
 
 
 @app.put("/api/business-settings")
@@ -180,6 +182,8 @@ async def update_business_settings_api(request: Request):
     if not isinstance(areas, list) or not areas or any(not isinstance(area, str) or not area.strip() for area in areas):
         raise HTTPException(status_code=400, detail="Provide at least one non-empty service area")
     areas = list(dict.fromkeys(area.strip() for area in areas))
+    if [area.casefold() for area in areas] != ["dharan"]:
+        raise HTTPException(status_code=400, detail="Delivery is currently limited to Dharan")
     if len(areas) > 20 or any(len(area) > 80 for area in areas):
         raise HTTPException(status_code=400, detail="Service areas must be 1-20 names, each up to 80 characters")
     db.set_business_setting("service_areas", areas)
