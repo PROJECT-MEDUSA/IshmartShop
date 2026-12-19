@@ -54,7 +54,7 @@ from commerce import (
 from database import db
 
 ADMIN_HTML = Path(__file__).resolve().parent / "static" / "admin.html"
-WAHA_URL = "http://localhost:3000"
+WAHA_URL = os.getenv("WAHA_URL", "http://localhost:3000").rstrip("/")
 WAHA_KEY = os.getenv("WAHA_API_KEY", "")
 WAHA_SESSION = os.getenv("WAHA_SESSION", "")
 SHOP_OWNER_PHONE = os.getenv("SHOP_OWNER_PHONE", "")
