@@ -1,0 +1,24 @@
+{
+    "test_data": true,
+    "description": "TEST DATA - temporary menu for testing only",
+    "currency": "NPR",
+    "items": [
+        { "name": "Buff Momo", "price": 150, "aliases": ["buff momo", "buff", "momo buff"] },
+        { "name": "Chicken Momo", "price": 180, "aliases": ["chicken momo", "chicken", "momo chicken"] },
+        { "name": "Veg Momo", "price": 130, "aliases": ["veg momo", "vegetable momo", "veg"] },
+        {
+            "name": "Chicken Chowmein",
+            "price": 160,
+            "aliases": ["chicken chowmein", "chowmein chicken", "chicken chow"]
+        },
+        { "name": "Buff Chowmein", "price": 150, "aliases": ["buff chowmein", "chowmein buff"] },
+        { "name": "Chicken Fried Rice", "price": 180, "aliases": ["chicken fried rice", "fried rice", "chicken rice"] },
+        { "name": "French Fries", "price": 120, "aliases": ["french fries", "fries", "alu fries"] },
+        {
+            "name": "Cold Drinks",
+            "price": 60,
+            "aliases": ["cold drinks", "cold drink", "coke", "coca cola", "soft drink"]
+        },
+        { "name": "Milk Tea", "price": 40, "aliases": ["milk tea", "tea", "chiya"] }
+    ]
+}

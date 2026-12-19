@@ -1,0 +1,481 @@
+import json
+import os
+import re
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DB_PATH = Path(os.getenv("SHOP_DB_PATH", ROOT / "data" / "ishmartshop.sqlite3"))
+LEGACY_ORDERS = ROOT / "data" / "orders.json"
+MENU_FILE = ROOT / "test_menu.json"
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def normalize_phone(phone):
+    digits = re.sub(r"\D", "", str(phone or ""))
+    if digits.startswith("977"):
+        return digits
+    if len(digits) == 10:
+        return "977" + digits
+    return digits
+
+
+class Database:
+    def __init__(self, path=DB_PATH):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.initialize()
+
+    def connect(self):
+        connection = sqlite3.connect(self.path, timeout=15)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA journal_mode = WAL")
+        return connection
+
+    def initialize(self):
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS products (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    description TEXT NOT NULL DEFAULT '',
+                    price INTEGER NOT NULL CHECK(price >= 0),
+                    category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+                    aliases TEXT NOT NULL DEFAULT '[]',
+                    available INTEGER NOT NULL DEFAULT 1,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    is_test_data INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS customers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    phone TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT NOT NULL UNIQUE,
+                    customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+                    customer_phone TEXT NOT NULL,
+                    customer_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    total INTEGER NOT NULL DEFAULT 0,
+                    fulfillment TEXT NOT NULL DEFAULT 'Not specified',
+                    address TEXT NOT NULL DEFAULT '',
+                    special_instructions TEXT NOT NULL DEFAULT '',
+                    notification_sent INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS order_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+                    product_name TEXT NOT NULL,
+                    quantity INTEGER NOT NULL CHECK(quantity > 0),
+                    unit_price INTEGER NOT NULL CHECK(unit_price >= 0),
+                    line_total INTEGER NOT NULL CHECK(line_total >= 0)
+                );
+                CREATE TABLE IF NOT EXISTS order_status_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                    old_status TEXT,
+                    new_status TEXT NOT NULL,
+                    changed_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS processed_webhook_events (
+                    event_key TEXT PRIMARY KEY,
+                    processed_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS customer_carts (
+                    customer_key TEXT PRIMARY KEY,
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS business_settings (
+                    setting_key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    name TEXT PRIMARY KEY,
+                    completed_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
+                CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders(status, created_at);
+                CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
+                CREATE INDEX IF NOT EXISTS idx_orders_phone ON orders(customer_phone);
+                CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items(product_id);
+                CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id, archived, available);
+            """)
+            db.execute(
+                "INSERT OR IGNORE INTO business_settings(setting_key, value_json, updated_at) VALUES (?, ?, ?)",
+                ("service_areas", json.dumps(["Dharan"]), utc_now()),
+            )
+            self._seed_test_menu(db)
+            self._migrate_legacy_orders(db)
+
+    def load_customer_cart(self, customer_key):
+        with self.connect() as db:
+            row = db.execute("SELECT state_json FROM customer_carts WHERE customer_key=?", (str(customer_key),)).fetchone()
+            if not row:
+                return None
+            try:
+                return json.loads(row["state_json"])
+            except json.JSONDecodeError:
+                return None
+
+    def save_customer_cart(self, customer_key, state):
+        with self.connect() as db:
+            db.execute("""
+                INSERT INTO customer_carts(customer_key, state_json, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(customer_key) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at
+            """, (str(customer_key), json.dumps(state, ensure_ascii=False), utc_now()))
+
+    def get_business_setting(self, setting_key, default=None):
+        with self.connect() as db:
+            row = db.execute("SELECT value_json FROM business_settings WHERE setting_key=?", (setting_key,)).fetchone()
+            if not row:
+                return default
+            try:
+                return json.loads(row["value_json"])
+            except json.JSONDecodeError:
+                return default
+
+    def set_business_setting(self, setting_key, value):
+        with self.connect() as db:
+            db.execute("""
+                INSERT INTO business_settings(setting_key, value_json, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(setting_key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+            """, (setting_key, json.dumps(value, ensure_ascii=False), utc_now()))
+
+    def _seed_test_menu(self, db):
+        if db.execute("SELECT 1 FROM products LIMIT 1").fetchone():
+            return
+        if not MENU_FILE.exists():
+            return
+        with MENU_FILE.open("r", encoding="utf-8") as file:
+            menu = json.load(file)
+        now = utc_now()
+        for item in menu.get("items", []):
+            self._insert_product(db, {
+                "name": item["name"],
+                "description": item.get("description", ""),
+                "price": int(item["price"]),
+                "category": item.get("category", "Uncategorized"),
+                "aliases": item.get("aliases", []),
+                "available": item.get("available", True),
+                "archived": False,
+                "is_test_data": bool(menu.get("test_data", False)),
+            }, now)
+
+    def _category_id(self, db, name):
+        name = (name or "Uncategorized").strip() or "Uncategorized"
+        db.execute("INSERT OR IGNORE INTO categories(name, created_at) VALUES (?, ?)", (name, utc_now()))
+        return db.execute("SELECT id FROM categories WHERE name = ?", (name,)).fetchone()[0]
+
+    def _insert_product(self, db, product, now=None):
+        now = now or utc_now()
+        category_id = self._category_id(db, product.get("category", "Uncategorized"))
+        db.execute("""
+            INSERT OR IGNORE INTO products
+                (name, description, price, category_id, aliases, available, archived, is_test_data, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            product["name"].strip(), product.get("description", ""), int(product["price"]), category_id,
+            json.dumps(product.get("aliases", []), ensure_ascii=False), int(bool(product.get("available", True))),
+            int(bool(product.get("archived", False))), int(bool(product.get("is_test_data", False))), now, now,
+        ))
+
+    def _migrate_legacy_orders(self, db):
+        marker = db.execute("SELECT 1 FROM schema_migrations WHERE name='legacy_orders_json' LIMIT 1").fetchone()
+        if marker or not LEGACY_ORDERS.exists():
+            return
+        try:
+            legacy = json.loads(LEGACY_ORDERS.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        for key, old in legacy.items():
+            customer_phone = normalize_phone(old.get("customer_chat_id", "")) or f"legacy-{key}"
+            now = old.get("created_at") or utc_now()
+            db.execute("INSERT OR IGNORE INTO customers(phone, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                       (customer_phone, old.get("customer_name", ""), now, now))
+            customer_id = db.execute("SELECT id FROM customers WHERE phone = ?", (customer_phone,)).fetchone()[0]
+            order_id = old.get("order_id") or str(key)
+            inserted = db.execute("""
+                INSERT OR IGNORE INTO orders
+                    (order_id, customer_id, customer_phone, customer_name, status, total, fulfillment, address,
+                     special_instructions, notification_sent, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                order_id, customer_id, customer_phone, old.get("customer_name", ""),
+                old.get("status", "pending"), int(old.get("total", 0)), old.get("delivery", "Not specified"),
+                old.get("address", ""), old.get("special_instructions", ""), int(bool(old.get("notification_sent"))), now, now,
+            ))
+            row = db.execute("SELECT id FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+            if row and inserted.rowcount == 1:
+                for item in old.get("items", []):
+                    db.execute("""
+                        INSERT INTO order_items(order_id, product_name, quantity, unit_price, line_total)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (row[0], item.get("name", "Unknown"), int(item.get("quantity", 1)),
+                          int(item.get("unit_price", 0)), int(item.get("line_total", 0))))
+                db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, NULL, ?, ?)", (row[0], old.get("status", "pending"), now))
+            db.execute("INSERT OR IGNORE INTO schema_migrations(name, completed_at) VALUES ('legacy_orders_json', ?)", (utc_now(),))
+
+    def list_products(self, include_archived=False):
+        query = """
+            SELECT p.*, c.name AS category FROM products p
+            LEFT JOIN categories c ON c.id = p.category_id
+        """
+        if not include_archived:
+            query += " WHERE p.archived = 0"
+        query += " ORDER BY c.name, p.name"
+        with self.connect() as db:
+            return [self._product_dict(row) for row in db.execute(query)]
+
+    @staticmethod
+    def _product_dict(row):
+        data = dict(row)
+        data["aliases"] = json.loads(data["aliases"] or "[]")
+        data["available"] = bool(data["available"])
+        data["archived"] = bool(data["archived"])
+        data["is_test_data"] = bool(data["is_test_data"])
+        return data
+
+    def save_product(self, product, product_id=None):
+        name = str(product.get("name", "")).strip()
+        if not name:
+            raise ValueError("Product name is required")
+        price = int(product.get("price", -1))
+        if price < 0:
+            raise ValueError("Price must be zero or greater")
+        now = utc_now()
+        with self.connect() as db:
+            category_id = self._category_id(db, product.get("category", "Uncategorized"))
+            aliases = json.dumps(product.get("aliases", []), ensure_ascii=False)
+            if product_id is None:
+                cursor = db.execute("""
+                    INSERT INTO products(name, description, price, category_id, aliases, available, is_test_data, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                """, (name, product.get("description", ""), price, category_id, aliases,
+                      int(bool(product.get("available", True))), now, now))
+                product_id = cursor.lastrowid
+            else:
+                cursor = db.execute("""
+                    UPDATE products SET name=?, description=?, price=?, category_id=?, aliases=?, available=?, updated_at=?
+                    WHERE id=? AND archived=0
+                """, (name, product.get("description", ""), price, category_id, aliases,
+                      int(bool(product.get("available", True))), now, product_id))
+                if cursor.rowcount == 0:
+                    raise KeyError("Product not found")
+            row = db.execute("""
+                SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE p.id=?
+            """, (product_id,)).fetchone()
+            return self._product_dict(row)
+
+    def archive_product(self, product_id):
+        with self.connect() as db:
+            cursor = db.execute("UPDATE products SET archived=1, updated_at=? WHERE id=? AND archived=0", (utc_now(), product_id))
+            return cursor.rowcount > 0
+
+    def restore_product(self, product_id):
+        with self.connect() as db:
+            cursor = db.execute("UPDATE products SET archived=0, updated_at=? WHERE id=? AND archived=1", (utc_now(), product_id))
+            return cursor.rowcount > 0
+
+    def create_order(self, cart, customer_phone, customer_name=""):
+        phone = normalize_phone(customer_phone)
+        if not cart.items:
+            raise ValueError("Cannot confirm an empty cart")
+        if not customer_name.strip() or not phone:
+            raise ValueError("Customer name and contact number are required")
+        if cart.delivery == "Delivery" and (not cart.address.strip() or not cart.address_validated):
+            raise ValueError("A validated delivery address is required")
+        now = utc_now()
+        with self.connect() as db:
+            db.execute("INSERT INTO customers(phone, name, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE customers.name END, updated_at=excluded.updated_at",
+                       (phone, customer_name, now, now))
+            customer_id = db.execute("SELECT id FROM customers WHERE phone=?", (phone,)).fetchone()[0]
+            cursor = db.execute("""
+                INSERT INTO orders(order_id, customer_id, customer_phone, customer_name, status, total, fulfillment, address,
+                                   special_instructions, created_at, updated_at)
+                VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
+            """, (customer_id, phone, customer_name, cart.delivery, cart.address, cart.special_instructions, now, now))
+            order_row_id = cursor.lastrowid
+            order_id = f"ISH-{uuid.uuid4().hex[:8].upper()}"
+            total = 0
+            for name, quantity in cart.items.items():
+                product = db.execute("SELECT id, name, price FROM products WHERE name=? COLLATE NOCASE AND archived=0 AND available=1", (name,)).fetchone()
+                if not product:
+                    raise ValueError(f"Product is unavailable: {name}")
+                line_total = int(product["price"]) * int(quantity)
+                total += line_total
+                db.execute("INSERT INTO order_items(order_id, product_id, product_name, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?, ?)",
+                           (order_row_id, product["id"], product["name"], quantity, product["price"], line_total))
+            db.execute("UPDATE orders SET order_id=?, total=?, updated_at=? WHERE id=?", (order_id, total, now, order_row_id))
+            db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, NULL, 'pending', ?)", (order_row_id, now))
+            return self.get_order(order_id, db=db)
+
+    def get_order(self, order_id, db=None):
+        own = db is None
+        db = db or self.connect()
+        try:
+            order = db.execute("""
+                SELECT o.*, c.name AS customer_name, c.phone AS customer_phone FROM orders o
+                LEFT JOIN customers c ON c.id=o.customer_id WHERE o.order_id=?
+            """, (order_id,)).fetchone()
+            if not order:
+                return None
+            data = dict(order)
+            data["notification_sent"] = bool(data["notification_sent"])
+            data["items"] = [dict(row) for row in db.execute("SELECT product_name AS name, quantity, unit_price, line_total FROM order_items WHERE order_id=? ORDER BY id", (data["id"],))]
+            data["id"] = data.pop("id")
+            return data
+        finally:
+            if own:
+                db.close()
+
+    def mark_notification_sent(self, order_id, sent):
+        with self.connect() as db:
+            db.execute("UPDATE orders SET notification_sent=?, updated_at=? WHERE order_id=?", (int(bool(sent)), utc_now(), order_id))
+
+    def claim_webhook(self, event_key):
+        with self.connect() as db:
+            cursor = db.execute("INSERT OR IGNORE INTO processed_webhook_events(event_key, processed_at) VALUES (?, ?)", (str(event_key), utc_now()))
+            db.execute("DELETE FROM processed_webhook_events WHERE processed_at < datetime('now', '-7 days')")
+            return cursor.rowcount == 1
+
+    def dashboard(self, date_from=None, date_to=None):
+        clauses, params = [], []
+        if date_from:
+            clauses.append("date(created_at) >= date(?)")
+            params.append(date_from)
+        if date_to:
+            clauses.append("date(created_at) <= date(?)")
+            params.append(date_to)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connect() as db:
+            totals = db.execute(f"""
+                SELECT COUNT(*) AS orders,
+                    SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed,
+                    SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,
+                    SUM(CASE WHEN status='completed' THEN total ELSE 0 END) AS revenue
+                FROM orders{where}
+            """, params).fetchone()
+            customers = db.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+            revenue_rows = db.execute(f"""
+                SELECT date(created_at) AS day, SUM(total) AS amount FROM orders
+                {where + (' AND' if where else ' WHERE')} status='completed'
+                GROUP BY date(created_at) ORDER BY day
+            """, params).fetchall()
+            recent_where = where.replace("created_at", "o.created_at") if where else ""
+            recent = self._order_rows(db, recent_where, params, limit=8)
+            best = db.execute(f"""
+                SELECT oi.product_name, SUM(oi.quantity) AS quantity, SUM(oi.line_total) AS revenue
+                FROM order_items oi JOIN orders o ON o.id=oi.order_id
+                {where + (' AND' if where else ' WHERE')} o.status='completed'
+                GROUP BY oi.product_name ORDER BY quantity DESC LIMIT 5
+            """, params).fetchall()
+            statuses = db.execute(f"SELECT status, COUNT(*) AS count FROM orders{where} GROUP BY status", params).fetchall()
+            return {
+                "revenue": totals["revenue"] or 0,
+                "orders": totals["orders"] or 0,
+                "completed": totals["completed"] or 0,
+                "pending": totals["pending"] or 0,
+                "customers": customers,
+                "revenue_by_day": [dict(row) for row in revenue_rows],
+                "recent_orders": recent,
+                "best_sellers": [dict(row) for row in best],
+                "statuses": [dict(row) for row in statuses],
+            }
+
+    def _order_rows(self, db, where="", params=(), limit=None, query=None, status=None):
+        clauses, values = [], []
+        if where:
+            clauses.append(where.removeprefix(" WHERE "))
+            values.extend(params)
+        if query:
+            clauses.append("(o.order_id LIKE ? OR c.name LIKE ? OR c.phone LIKE ? OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id=o.id AND oi.product_name LIKE ?))")
+            values.extend([f"%{query}%"] * 4)
+        if status:
+            clauses.append("o.status=?")
+            values.append(status)
+        condition = " WHERE " + " AND ".join(clauses) if clauses else ""
+        sql = f"""
+            SELECT o.order_id, o.status, o.total, o.created_at, o.fulfillment,
+                   c.name AS customer_name, c.phone AS customer_phone,
+                   (SELECT group_concat(quantity || 'x ' || product_name, ', ') FROM order_items WHERE order_id=o.id) AS items_summary
+            FROM orders o LEFT JOIN customers c ON c.id=o.customer_id{condition}
+            ORDER BY o.created_at DESC
+        """
+        if limit:
+            sql += " LIMIT ?"
+            values.append(limit)
+        return [dict(row) for row in db.execute(sql, values)]
+
+    def list_orders(self, query=None, status=None, date_from=None, date_to=None):
+        clauses, params = [], []
+        if date_from:
+            clauses.append("date(o.created_at) >= date(?)")
+            params.append(date_from)
+        if date_to:
+            clauses.append("date(o.created_at) <= date(?)")
+            params.append(date_to)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connect() as db:
+            return self._order_rows(db, where, params, query=query, status=status)
+
+    def update_status(self, order_id, status):
+        allowed = {"pending", "preparing", "ready", "completed", "cancelled"}
+        if status not in allowed:
+            raise ValueError("Invalid order status")
+        now = utc_now()
+        with self.connect() as db:
+            row = db.execute("SELECT id, status FROM orders WHERE order_id=?", (order_id,)).fetchone()
+            if not row:
+                return None
+            if row["status"] != status:
+                db.execute("UPDATE orders SET status=?, updated_at=? WHERE id=?", (status, now, row["id"]))
+                db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, ?, ?, ?)", (row["id"], row["status"], status, now))
+            return self.get_order(order_id, db)
+
+    def list_customers(self, query=None):
+        params = []
+        condition = ""
+        if query:
+            condition = "WHERE c.name LIKE ? OR c.phone LIKE ?"
+            params = [f"%{query}%", f"%{query}%"]
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(f"""
+                SELECT c.id, c.name, c.phone, COUNT(o.id) AS total_orders,
+                    COALESCE(SUM(CASE WHEN o.status='completed' THEN o.total ELSE 0 END), 0) AS completed_spending,
+                    MAX(o.created_at) AS last_order
+                FROM customers c LEFT JOIN orders o ON o.customer_id=c.id
+                {condition} GROUP BY c.id ORDER BY last_order DESC
+            """, params)]
+
+    def customer_detail(self, customer_id):
+        with self.connect() as db:
+            row = db.execute("SELECT id, name, phone, created_at FROM customers WHERE id=?", (customer_id,)).fetchone()
+            if not row:
+                return None
+            return {"customer": dict(row), "orders": self._order_rows(db, " WHERE c.id=?", [customer_id])}
+
+
+# Shared app repository; SQLite connections are short-lived and safe across worker threads.
+db = Database()
