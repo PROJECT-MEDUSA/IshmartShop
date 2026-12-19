@@ -168,3 +168,106 @@ def test_owner_other_messages_never_touch_cart_or_gemini(owner_db, monkeypatch):
     run("hello owner", "9700000009@lid")
 
     assert "Owner commands:" in send_text.await_args.args[1]
+
+
+def test_lid_resolved_to_owner_phone_is_remembered(owner_db, monkeypatch):
+    chat = "9705974665@lid"
+    async def lookup(_chat):
+        owner_db.set_business_setting("owner_chat_ids", [_chat])
+        return True
+
+    monkeypatch.setattr(app_module, "resolve_lid_owner", lookup)
+    send_text = AsyncMock(return_value=True)
+    monkeypatch.setattr(app_module, "send_text", send_text)
+
+    run("/whoami", chat)
+
+    assert send_text.await_args.args[1] == "You are the shop owner."
+    assert owner_db.get_business_setting("owner_chat_ids") == [chat]
+
+
+def test_lid_lookup_failure_falls_back_to_customer_flow(owner_db, monkeypatch):
+    chat = "9800000010@lid"
+    async def lookup(_chat):
+        return False
+
+    monkeypatch.setattr(app_module, "resolve_lid_owner", lookup)
+    send_text = AsyncMock(return_value=True)
+    ask_ai = Mock(return_value={"intent": "reply", "reply": "Customer fallback"})
+    monkeypatch.setattr(app_module, "send_text", send_text)
+    monkeypatch.setattr(app_module, "ask_ai", ask_ai)
+
+    run("random customer text", chat)
+
+    ask_ai.assert_called_once()
+
+
+@pytest.mark.parametrize("phrase", ["1", "accept", "Accept order", "approve", "ok accept", "✅"])
+def test_each_accepted_owner_command_phrase(owner_db, monkeypatch, phrase):
+    order = create_order(owner_db)
+    owner_db.set_business_setting("owner_chat_ids", ["9700000011@lid"])
+    send_text = AsyncMock(return_value=True)
+    monkeypatch.setattr(app_module, "send_text", send_text)
+
+    run(phrase, "9700000011@lid")
+
+    assert owner_db.get_order(order["order_id"])["status"] == "accepted"
+
+
+def test_whoami_owner_and_customer(owner_db, monkeypatch):
+    send_text = AsyncMock(return_value=True)
+    monkeypatch.setattr(app_module, "send_text", send_text)
+
+    owner_db.set_business_setting("owner_chat_ids", ["9700000012@lid"])
+    run("/whoami", "9700000012@lid")
+    assert send_text.await_args.args[1] == "You are the shop owner."
+
+    run("/whoami", "9800000012@lid")
+    assert send_text.await_args.args[1] == "You are a customer."
+
+
+@pytest.mark.parametrize("phrase", ["accept", "accept order", "reject", "reject order"])
+def test_unpaired_owner_command_hint(owner_db, monkeypatch, phrase):
+    chat = "9800000013@lid"
+    async def lookup(_chat):
+        return False
+
+    monkeypatch.setattr(app_module, "resolve_lid_owner", lookup)
+    send_text = AsyncMock(return_value=True)
+    monkeypatch.setattr(app_module, "send_text", send_text)
+
+    run(phrase, chat)
+
+    assert send_text.await_args.args[1] == "Owner commands only work from the paired owner phone. Owners: send /owner <secret> to pair."
+
+
+def test_customer_sending_1_during_quantity_question(owner_db, monkeypatch):
+    chat = "9800000014@lid"
+    async def lookup(_chat):
+        return False
+
+    monkeypatch.setattr(app_module, "resolve_lid_owner", lookup)
+    send_text = AsyncMock(return_value=True)
+    ask_ai = Mock(side_effect=AssertionError("Gemini must not handle quantity answer"))
+    monkeypatch.setattr(app_module, "send_text", send_text)
+    monkeypatch.setattr(app_module, "ask_ai", ask_ai)
+
+    run("chicken momo", chat)
+    run("1", chat)
+
+    cart = Cart.load(owner_db, chat)
+    assert cart.items.get("Chicken Momo") == 1
+
+
+def test_owner_other_messages_never_touch_cart_or_gemini(owner_db, monkeypatch):
+    owner_db.set_business_setting("owner_chat_ids", ["9700000009@lid"])
+    send_text = AsyncMock(return_value=True)
+    ask_ai = Mock(side_effect=AssertionError("Gemini must not be called"))
+    cart_load = Mock(side_effect=AssertionError("Cart must not be loaded"))
+    monkeypatch.setattr(app_module, "send_text", send_text)
+    monkeypatch.setattr(app_module, "ask_ai", ask_ai)
+    monkeypatch.setattr(app_module.Cart, "load", cart_load)
+
+    run("hello owner", "9700000009@lid")
+
+    assert "Owner commands:" in send_text.await_args.args[1]
