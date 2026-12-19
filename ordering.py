@@ -200,6 +200,8 @@ def format_owner_notification(order: dict) -> str:
         f"Delivery/Pickup: {order['delivery']}",
         f"Address: {address}",
         f"Special instructions: {instructions}",
+        "",
+        "Reply 1 to accept, 2 to reject (or: accept <id> / reject <id> reason).",
     ])
 
 

@@ -12,6 +12,7 @@ WAHA WEBHOOK (dashboard > your session > Webhooks)
   URL:   https://YOUR-NGROK-LINK/waha
   Event: message
 """
+import hmac
 import os
 import asyncio
 import hashlib
@@ -39,6 +40,7 @@ from admin_auth import (
 )
 from commerce import (
     Cart,
+    _verified_sender_phone,
     apply_extracted_intent,
     format_owner_notification,
     menu_text,
@@ -58,6 +60,7 @@ GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
 app = FastAPI()
 login_attempts: dict[str, list[float]] = {}
+owner_pairing_attempts: dict[str, list[float]] = {}
 
 
 def ask_ai(text: str, cart: Cart) -> dict:
@@ -116,6 +119,93 @@ async def send_text(chat_id: str, text: str):
 
 
 async def handle(chat_id: str, text: str, customer_name: str = ""):
+    pairing_secret = os.getenv("OWNER_PAIRING_SECRET", "")
+
+    if text.startswith("/owner "):
+        if text == "/owner unpair":
+            if not is_owner(chat_id):
+                await send_text(chat_id, "Only a verified owner can unpair.")
+                return
+            ids = [item for item in owner_chat_ids() if item != chat_id]
+            db.set_business_setting("owner_chat_ids", ids)
+            await send_text(chat_id, "Owner pairing removed.")
+            owner_pairing_attempts.pop(chat_id, None)
+            return
+
+        if not pairing_secret:
+            await send_text(chat_id, "Owner pairing is disabled.")
+            return
+
+        candidate = text[len("/owner "):]
+        if hmac.compare_digest(candidate, pairing_secret):
+            ids = owner_chat_ids()
+            if chat_id not in ids:
+                ids = (ids + [chat_id])[:5]
+                db.set_business_setting("owner_chat_ids", ids)
+            owner_pairing_attempts.pop(chat_id, None)
+            await send_text(chat_id, "Owner verified. You will get order alerts here.")
+            return
+
+        now = time.time()
+        attempts = [stamp for stamp in owner_pairing_attempts.get(chat_id, []) if now - stamp < 900]
+        if len(attempts) >= 5:
+            owner_pairing_attempts[chat_id] = attempts
+            await send_text(chat_id, "Too many wrong pairing attempts. Try again in 15 minutes.")
+            return
+        attempts.append(now)
+        owner_pairing_attempts[chat_id] = attempts
+        await send_text(chat_id, "Owner pairing secret is incorrect.")
+        return
+
+    if is_owner(chat_id):
+        normalized = text.strip().lower()
+        action = ""
+        order_id = ""
+        reason = ""
+
+        if normalized in {"1", "accept"}:
+            action = "accepted"
+        elif normalized.startswith("accept "):
+            action = "accepted"
+            order_id = text.strip().split(maxsplit=1)[1].strip()
+        elif normalized in {"2", "reject"}:
+            action = "rejected"
+        elif normalized.startswith("reject "):
+            action = "rejected"
+            parts = text.strip().split(maxsplit=2)
+            order_id = parts[1].strip() if len(parts) > 1 else ""
+            reason = parts[2].strip() if len(parts) > 2 else ""
+
+        if action:
+            if not order_id:
+                pending = db.list_orders(status="pending")
+                if not pending:
+                    await send_text(chat_id, "No pending orders.")
+                    return
+                if len(pending) > 1:
+                    lines = ["Several pending orders:"]
+                    for order in pending:
+                        lines.append(f"- {order['order_id']} — {order.get('customer_name') or 'Not provided'} — NPR {order['total']}")
+                    lines.append("Reply with accept <id> or reject <id> [reason].")
+                    await send_text(chat_id, "\n".join(lines))
+                    return
+                order_id = pending[0]["order_id"]
+
+            order = db.get_order(order_id)
+            if not order:
+                await send_text(chat_id, f"Order {order_id} not found.")
+                return
+            if order.get("status") != "pending":
+                await send_text(chat_id, f"Order {order_id} is already {order.get('status')}.")
+                return
+
+            await apply_order_status(order_id, action, reason)
+            await send_text(chat_id, f"Order {order_id} {'accepted' if action == 'accepted' else 'rejected'}.")
+            return
+
+        await send_text(chat_id, owner_help())
+        return
+
     cart = Cart.load(db, chat_id)
     if customer_name and not cart.customer_name:
         cart.customer_name = customer_name
@@ -142,14 +232,24 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
             cart.state = "confirmed"
             cart.pending_question = ""
             cart.awaiting_confirmation = False
-            if SHOP_OWNER_PHONE:
-                owner_chat_id = normalize_nepal_phone(SHOP_OWNER_PHONE) + "@c.us"
+
+            destinations = list(dict.fromkeys(owner_chat_ids()))
+            owner_phone = normalize_nepal_phone(os.getenv("SHOP_OWNER_PHONE", ""))
+            if owner_phone:
+                destinations.append(owner_phone + "@c.us")
+
+            alert_sent = False
+            for owner_chat_id in destinations:
                 sent = await send_text(owner_chat_id, format_owner_notification(order))
-                db.mark_notification_sent(order["order_id"], sent)
-            else:
-                print("Owner notification not sent: SHOP_OWNER_PHONE is not configured")
-            suffix = "" if SHOP_OWNER_PHONE else " Owner notification is not configured."
-            answer = f"Pakkai! Order confirmed bhayo. Order ID: {order['order_id']}.{suffix}"
+                alert_sent = alert_sent or sent
+            db.mark_notification_sent(order["order_id"], alert_sent)
+
+            suffix = "" if alert_sent else " Owner notification is not configured or could not be sent."
+            answer = (
+                f"Order receive bhayo ra shop le confirm garna parkhairaheko cha. "
+                f"Order ID: {order['order_id']}. Shop accept or reject garda hami yahi message garnechhau."
+                f"{suffix}"
+            )
     cart.confirmation_key = hashlib.sha256(
         f"{chat_id}:{cart.summary(database=db, include_customer=True)}".encode("utf-8")
     ).hexdigest()
@@ -264,27 +364,7 @@ async def update_order_api(order_id: str, request: Request):
     payload = await request.json()
     status = str(payload.get("status", ""))
     rejection_reason = str(payload.get("rejection_reason", ""))
-    try:
-        order = db.update_status(order_id, status, rejection_reason)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-
-    messages = {
-        "accepted": "Hajur ko order accept bhayo! Ahile prepare gardai chhau.",
-        "rejected": "Maaf garnuhola hajur, hajur ko order ahile accept garna sakiyena." + (f" {rejection_reason.strip()}" if rejection_reason.strip() else ""),
-        "preparing": "Hajur ko order prepare gariraheko cha.",
-        "ready": "Hajur ko order tayari bhayo.",
-        "out_for_delivery": "Hajur ko order delivery ma pathaiyo.",
-        "delivered": "Hajur ko order delivered bhayo. Dhanyabad!",
-        "cancelled": "Hajur ko order cancel bhayo.",
-    }
-    if status in messages and order.get("customer_phone"):
-        chat_id = normalize_nepal_phone(order["customer_phone"]) + "@c.us"
-        sent = await send_text(chat_id, f"{messages[status]}\nOrder ID: {order_id}")
-        db.mark_notification_sent(order_id, sent)
-    return order
+    return await apply_order_status(order_id, status, rejection_reason)
 
 
 @app.get("/api/customers")
@@ -425,6 +505,48 @@ async def waha(req: Request, bg: BackgroundTasks):
         if not db.claim_webhook(str(event_id)):
             return {"ok": True}
 
-    print(f"Incoming WAHA message chat={chat_id} text={text[:200]}")
+    logged_text = "[redacted pairing message]" if str(text).startswith("/owner ") else str(text)[:200]
+    print(f"Incoming WAHA message chat={chat_id} text={logged_text}")
     bg.add_task(handle, chat_id, text, customer_name)
     return {"ok": True}
+
+
+async def apply_order_status(order_id: str, status: str, rejection_reason: str = ""):
+    try:
+        order = db.update_status(order_id, status, rejection_reason)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    messages = {
+        "accepted": "Hajur ko order accept bhayo! Ahile prepare gardai chhau.",
+        "rejected": "Maaf garnuhola hajur, hajur ko order ahile accept garna sakiyena." + (f" {rejection_reason.strip()}" if rejection_reason.strip() else ""),
+        "preparing": "Hajur ko order prepare gariraheko cha.",
+        "ready": "Hajur ko order tayari bhayo.",
+        "out_for_delivery": "Hajur ko order delivery ma pathaiyo.",
+        "delivered": "Hajur ko order delivered bhayo. Dhanyabad!",
+        "cancelled": "Hajur ko order cancel bhayo.",
+    }
+    if status in messages and order.get("customer_phone"):
+        customer_chat_id = normalize_nepal_phone(order["customer_phone"]) + "@c.us"
+        sent = await send_text(customer_chat_id, f"{messages[status]}\nOrder ID: {order_id}")
+        db.mark_notification_sent(order_id, sent)
+    return order
+
+
+def owner_chat_ids() -> list[str]:
+    value = db.get_business_setting("owner_chat_ids", [])
+    return [str(chat_id) for chat_id in value if isinstance(chat_id, str)] if isinstance(value, list) else []
+
+
+def is_owner(chat_id: str) -> bool:
+    if chat_id in owner_chat_ids():
+        return True
+    sender_phone = _verified_sender_phone(chat_id)
+    owner_phone = normalize_nepal_phone(os.getenv("SHOP_OWNER_PHONE", ""))
+    return bool(sender_phone and owner_phone and sender_phone == owner_phone)
+
+
+def owner_help() -> str:
+    return "Owner commands: 1 or accept [order id]; 2 or reject [order id] [reason]; /owner unpair."

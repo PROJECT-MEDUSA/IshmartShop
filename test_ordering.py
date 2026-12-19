@@ -54,6 +54,7 @@ class OrderingTests(unittest.TestCase):
             self.assertIn("TOTAL: NPR 360", notification)
             self.assertIn("Pickup", notification)
             self.assertIn("less spicy", notification)
+            self.assertIn("Reply 1 to accept, 2 to reject", notification)
 
     def test_phone_normalization(self):
         self.assertEqual(normalize_nepal_phone("9705974665"), "9779705974665")

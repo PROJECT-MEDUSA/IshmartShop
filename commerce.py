@@ -804,6 +804,8 @@ def format_owner_notification(order: dict) -> str:
         f"Address: {order.get('address') or 'Not applicable'}",
         f"Special instructions: {order.get('special_instructions') or 'None'}",
         f"General note: {order.get('general_note') or 'None'}",
+        "",
+        "Reply 1 to accept, 2 to reject (or: accept <id> / reject <id> reason).",
     ])
 
 
