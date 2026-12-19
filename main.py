@@ -3,9 +3,9 @@ from fastapi.responses import PlainTextResponse
 from dotenv import load_dotenv
 import os
 
-load_dotenv()
+from app import app
 
-app = FastAPI(title="IshmartShop")
+load_dotenv()
 
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN")
 

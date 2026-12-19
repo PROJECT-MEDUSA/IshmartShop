@@ -287,6 +287,30 @@ class WhatsAppOrderingTests(unittest.TestCase):
             self.send("2 chicken momo")
         self.assertEqual(Cart.load(self.db, self.phone).items["Chicken Momo"], 2)
 
+    def test_customizations_and_general_note_survive_cart_and_order(self):
+        option = self.db.save_customization({"name": "Extra cheese", "category": "extra", "price": 30, "available": True})
+        self.assertEqual(option["price"], 30)
+        self.send("2 chicken momo")
+        self.send("momo ma extra cheese haldinu")
+        self.send("onion nahalnu hai")
+        self.send("ali spicy banaidinu")
+        self.send("chutney separate rakhnu")
+        self.send("general note: Please pack sauce separately")
+        cart = Cart.load(self.db, self.phone)
+        custom = cart.item_customizations["Chicken Momo"]
+        self.assertIn("Extra cheese", custom["selected_extras"])
+        self.assertIn("onion", " ".join(custom["removed_ingredients"]).lower())
+        self.assertIn("Extra spicy", custom["preparation_preferences"])
+        self.assertIn("Pack separately", custom["packaging_preferences"])
+        self.assertIn("sauce separately", cart.general_note)
+        self.complete_details()
+        cart = Cart.load(self.db, self.phone)
+        cart.confirmation_key = "customization-test-key"
+        order = self.db.create_order(cart, cart.customer_phone, cart.customer_name)
+        self.assertGreater(order["total"], 360)
+        self.assertEqual(order["items"][0]["selected_extras"], ["Extra cheese"])
+        self.assertEqual(order["general_note"], "Please pack sauce separately")
+
 
 if __name__ == "__main__":
     unittest.main()

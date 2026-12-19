@@ -32,6 +32,25 @@ POSITIVE_PATTERN = re.compile(r"\b(yes|yeah|yep|ho|haan|hajur|thik cha|pakkai|co
 CANCEL_PATTERN = re.compile(r"\b(cancel|radd|band gara|order cancel)\b|रद्द", re.I)
 CHECKOUT_PATTERN = re.compile(r"\b(check ?out|place order|order gara|confirm order|order confirm|finalize)\b|अर्डर गर", re.I)
 QUESTION_PATTERN = re.compile(r"\b(available|cha|cha ki|paucha|pauxa|price kati|kasto cha)\b|\?$", re.I)
+GREETING_PATTERN = re.compile(
+    r"^(?:hi|hello|hey|namaste|namaskar|nmaaste|snamaste|hola|good\s+(?:morning|afternoon|evening))[!,. ]*$",
+    re.I,
+)
+AVAILABILITY_PATTERN = re.compile(
+    r"\b(available|cha|chha|chha\?|cha\?|paucha|pauxa|do\s+you\s+have|have\s+you\s+got|is\s+.+\s+available)\b|\?$",
+    re.I,
+)
+ORDER_REQUEST_PATTERN = re.compile(
+    r"\b(give|gimme|get|want|need|order|buy|deu|dinus|dinu|chahiyo|chahincha|halko|add|kinnu)\b",
+    re.I,
+)
+STOP_SUBJECT_WORDS = {
+    "boy", "girl", "please", "pls", "dai", "didi", "bhai", "sister", "brother",
+    "give", "gimme", "get", "me", "want", "need", "order", "buy", "deu", "dinus",
+    "dinu", "chahiyo", "chahincha", "halko", "add", "the", "a", "an", "some",
+    "to", "for", "now", "today", "momo", "momos", "plate", "plates", "piece", "pieces",
+    "packet", "packets", "euta", "dui", "tin", "cha", "chha", "chai", "ani",
+}
 
 
 def current_products(database=None):
@@ -472,6 +491,26 @@ def _handle_pending_answer(cart, text, repository):
     return None
 
 
+def _customization_target(cart):
+    if cart.last_item in cart.items:
+        return cart.last_item
+    if len(cart.items) == 1:
+        return next(iter(cart.items))
+    return ""
+
+
+def _ensure_item_customization(cart, name):
+    if not name:
+        return None
+    return cart.item_customizations.setdefault(name, {
+        "selected_extras": [],
+        "removed_ingredients": [],
+        "preparation_preferences": [],
+        "packaging_preferences": [],
+        "special_instructions": "",
+    })
+
+
 def process_customer_message(cart: Cart, text: str, database=None, sender_phone=""):
     repository = database or db
     stripped = text.strip()
@@ -561,12 +600,12 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             return _next_checkout_question(cart, repository), None
         return "Delivery set gare. Dharan ko delivery address checkout bela magchhu.", None
 
-    instructions_match = re.search(r"(?:special instructions?|note|khas)\s*[:=-]?\s*(.+)", stripped, re.I)
+    instructions_match = re.search(r"(?:special instructions?|khas)\s*[:=-]?\s*(.+)", stripped, re.I)
     if instructions_match:
         cart.special_instructions = instructions_match.group(1).strip()
         return "Special instructions save gare.", None
 
-    name_match = re.search(r"(?:mero naam|my name is|name is|naam)\s*(?:ho)?\s*[:=-]?\s*(.+)", stripped, re.I)
+    name_match = re.search(r"(?:mero नाम|my name is|name is|naam)\s*(?:ho)?\s*[:=-]?\s*(.+)", stripped, re.I)
     if name_match:
         cart.customer_name = name_match.group(1).strip()
         if cart.state == "collecting_customer_details":
@@ -583,6 +622,11 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
                 return _next_checkout_question(cart, repository), None
 
     mentions = _product_mentions(stripped, items)
+    if re.search(r"general note|order note", stripped, re.I):
+        note_match = re.search(r"(?:general note|order note)\s*[:=-]?\s*(.+)", stripped, re.I)
+        if note_match:
+            cart.general_note = note_match.group(1).strip()[:1000]
+            return "General order note save gare.", None
     custom_target = _customization_target(cart)
     custom = _ensure_item_customization(cart, custom_target) if custom_target else None
 
@@ -606,6 +650,12 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             if removed:
                 custom["removed_ingredients"] = list(dict.fromkeys([*custom["removed_ingredients"], removed]))
                 return f"Huss, {removed} nahalne bhanera note gare.", None
+    if re.search(r"([a-zA-Z\u0900-\u097f]+)\s+(nahalnu|nahalne|hataideu|hata)\b", stripped, re.I) and custom and not mentions:
+        remove_before = re.search(r"([a-zA-Z\u0900-\u097f]+)\s+(nahalnu|nahalne|hataideu|hata)\b", stripped, re.I)
+        removed = remove_before.group(1).strip()
+        if removed:
+            custom["removed_ingredients"] = list(dict.fromkeys([*custom["removed_ingredients"], removed]))
+            return f"Huss, {removed} nahalne bhanera note gare.", None
 
     if re.search(r"extra spicy|ali spicy|piro|spicy|tikha", stripped, re.I) and custom:
         custom["preparation_preferences"] = list(dict.fromkeys([*custom["preparation_preferences"], "Extra spicy"]))
@@ -615,12 +665,16 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         custom["packaging_preferences"] = list(dict.fromkeys([*custom["packaging_preferences"], "Pack separately"]))
         return "Huss, separate rakhne bhanera note gare.", None
 
-    if re.search(r"general note|order note|special instructions?|cook.*note", stripped, re.I):
-        note_match = re.search(r"(?:general note|order note|special instructions?|cook.*note)\s*[:=-]?\s*(.+)", stripped, re.I)
+    if re.search(r"general note|order note", stripped, re.I):
+        note_match = re.search(r"(?:general note|order note)\s*[:=-]?\s*(.+)", stripped, re.I)
         if note_match:
             cart.general_note = note_match.group(1).strip()[:1000]
             return "General order note save gare.", None
 
+    instructions_match = re.search(r"(?:special instructions?|khas)\s*[:=-]?\s*(.+)", stripped, re.I)
+    if instructions_match:
+        cart.special_instructions = instructions_match.group(1).strip()
+        return "Special instructions save gare.", None
     if cart.pending_question == "momo_quantity":
         quantity = extract_quantity(normalized)
         if not _quantity_tokens(normalized) or not 1 <= quantity <= 99:
@@ -801,21 +855,38 @@ def apply_extracted_intent(cart, intent, database=None):
     return "Cart update bhayo:\n" + cart.summary(items), None
 
 
-def _customization_target(cart):
-    if cart.last_item in cart.items:
-        return cart.last_item
-    if len(cart.items) == 1:
-        return next(iter(cart.items))
-    return ""
+def is_greeting(text):
+    normalized = re.sub(r"[^a-zA-Z\u0900-\u097f ]", " ", str(text).strip()).strip().casefold()
+    if not normalized:
+        return False
+    first = normalized.split()[0]
+    return first in {"hi", "hello", "hey", "namaste", "namaskar", "hola", "good"}
 
 
-def _ensure_item_customization(cart, name):
-    if not name:
+def suggest_available_alternatives(repository, limit=3):
+    products = current_products(repository)
+    if not products:
+        return "No items are available right now."
+    names = [product["name"] for product in products[:limit]]
+    if len(names) == 1:
+        return f"Would you like to try {names[0]} instead?"
+    return "Would you like to try " + ", ".join(names[:-1]) + f" or {names[-1]} instead?"
+
+
+def detect_unavailable_request(text, repository):
+    normalized = str(text).strip().casefold()
+    if not ORDER_REQUEST_PATTERN.search(normalized) and not _quantity_tokens(normalized):
         return None
-    return cart.item_customizations.setdefault(name, {
-        "selected_extras": [],
-        "removed_ingredients": [],
-        "preparation_preferences": [],
-        "packaging_preferences": [],
-        "special_instructions": "",
-    })
+
+    known_items = current_products(repository)
+    known_mentions = _product_mentions(normalized, known_items)
+    generic_matches = re.search(r"(?<!\w)(momo|momoa|chowmein|fried\s*rice|milk\s*tea|cold\s*drink|coke|fries)(?!\w)", normalized)
+    if known_mentions or generic_matches:
+        return None
+
+    words = re.findall(r"[a-zA-Z]+", normalized)
+    subject_words = [word for word in words if word not in STOP_SUBJECT_WORDS]
+    if not subject_words:
+        return None
+    candidate = " ".join(subject_words[:4])
+    return candidate if len(candidate) >= 3 else None

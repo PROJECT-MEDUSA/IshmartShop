@@ -435,6 +435,7 @@
                 display: block;
                 color: var(--muted);
                 font: 500 10px var(--sans);
+                margin-top: 4px;
             }
             .status-list {
                 display: grid;
@@ -998,6 +999,13 @@
                             <button id="saveSettings" class="btn">Save settings</button>
                         </div>
                     </section>
+                    <section class="panel" style="margin-top: 18px">
+                        <div class="panel-head">
+                            <h2>Customizations & extras</h2>
+                            <button id="addCustomization" class="btn">＋ Add customization</button>
+                        </div>
+                        <div class="panel-body"><div id="customizationsTable" class="table-wrap"></div></div>
+                    </section>
                 </section>
             </main>
         </div>
@@ -1248,113 +1256,50 @@
                     row.addEventListener("click", () => openCustomer(row.dataset.customer)),
                 );
             }
-            function openModal(title, body, footer = "") {
-                $("#modalRoot").innerHTML =
-                    `<div class="modal-backdrop" data-dismiss><section class="modal" role="dialog" aria-modal="true"><div class="modal-head"><h2>${esc(title)}</h2><button class="icon-button" data-close aria-label="Close">×</button></div><div class="modal-body">${body}</div>${footer ? `<div class="modal-foot">${footer}</div>` : ""}</section></div>`;
-                $("[data-dismiss]").addEventListener("click", e => {
-                    if (e.target === e.currentTarget) closeModal();
-                });
-                $$("[data-close]").forEach(button => button.addEventListener("click", closeModal));
+            async function loadCustomizations() {
+                const rows = await api("/api/customizations");
+                const root = $("#customizationsTable");
+                root.innerHTML = rows.length
+                    ? `<table><thead><tr><th>Name</th><th>Category</th><th>Price</th><th>Available</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${esc(row.name)}</strong></td><td>${esc(row.category)}</td><td>${row.price == null ? '<span class="subtle">Not configured</span>' : money(row.price)}</td><td>${row.available ? "Yes" : "No"}</td></tr>`).join("")}</tbody></table>`
+                    : '<div class="empty">No customizations configured.</div>';
             }
-            function closeModal() {
-                $("#modalRoot").replaceChildren();
-            }
-            async function openOrder(orderId) {
-                try {
-                    const order = await api(`/api/orders/${encodeURIComponent(orderId)}`);
-                    const statuses = ["pending", "preparing", "ready", "completed", "cancelled"];
-                    const body = `<div class="detail-grid"><div><div class="detail-label">Order ID</div><div class="detail-value">${esc(order.order_id)}</div></div><div><div class="detail-label">Placed</div><div class="detail-value">${dateTime(order.created_at)}</div></div><div><div class="detail-label">Customer</div><div class="detail-value">${esc(order.customer_name || "Customer")}<br>${esc(order.customer_phone)}</div></div><div><div class="detail-label">Fulfillment</div><div class="detail-value">${esc(order.fulfillment)}</div></div></div><div class="detail-block"><div class="detail-label">Items</div><div class="detail-items">${order.items.map(item => `<div class="detail-item"><span>${item.quantity} × ${esc(item.name)} <span class="subtle">(${money(item.unit_price)} each)</span></span><strong>${money(item.line_total)}</strong></div>`).join("")}<div class="detail-item"><strong>Total</strong><strong>${money(order.total)}</strong></div></div></div><div class="detail-grid detail-block"><div><div class="detail-label">Delivery address</div><div class="detail-value">${esc(order.address || "—")}</div></div><div><div class="detail-label">Special instructions</div><div class="detail-value">${esc(order.special_instructions || "—")}</div></div></div><div class="field"><label for="orderStatusUpdate">Order status</label><select id="orderStatusUpdate">${statuses.map(status => `<option ${status === order.status ? "selected" : ""}>${status}</option>`).join("")}</select></div><div class="detail-block"><div class="detail-label">Status history</div>${(order.status_history || []).map(h => `<p class="subtle">${esc(h.new_status)} · ${dateTime(h.changed_at)}</p>`).join("")}</div>`;
-                    openModal(
-                        `Order ${order.order_id}`,
-                        body,
-                        '<button class="btn secondary" data-close>Close</button><button class="btn" id="saveOrderStatus">Save status</button>',
-                    );
-                    $("#saveOrderStatus").addEventListener("click", async () => {
-                        try {
-                            await api(`/api/orders/${encodeURIComponent(orderId)}`, {
-                                method: "PATCH",
-                                body: JSON.stringify({ status: $("#orderStatusUpdate").value }),
-                            });
-                            closeModal();
-                            toast("Order status updated");
-                            loadPage(state.page);
-                        } catch (error) {
-                            toast(error.message);
-                        }
-                    });
-                } catch (error) {
-                    toast(error.message);
-                }
-            }
-            async function openCustomer(id) {
-                try {
-                    const data = await api(`/api/customers/${id}`);
-                    const c = data.customer;
-                    const body = `<div class="detail-grid"><div><div class="detail-label">Customer</div><div class="detail-value">${esc(c.name || "Customer")}</div></div><div><div class="detail-label">WhatsApp</div><div class="detail-value">${esc(c.phone)}</div></div></div><div class="detail-block"><div class="detail-label">Order history</div><div class="table-wrap">${data.orders.length ? `<table><thead><tr><th>Order</th><th>Date</th><th>Total</th><th>Status</th></tr></thead><tbody>${data.orders.map(o => `<tr><td>${esc(o.order_id)}</td><td>${dateOnly(o.created_at)}</td><td>${money(o.total)}</td><td>${esc(o.status)}</td></tr>`).join("")}</tbody></table>` : '<div class="empty">No orders.</div>'}</div></div>`;
-                    openModal("Customer details", body, '<button class="btn secondary" data-close>Close</button>');
-                } catch (error) {
-                    toast(error.message);
-                }
-            }
-            function editProduct(id = null) {
-                const product = state.products.find(item => item.id === id);
-                const body = `<form id="productForm"><div class="form-grid"><div class="field"><label for="productName">Product name</label><input id="productName" name="name" required value="${esc(product?.name || "")}"></div><div class="field"><label for="productPrice">Price (NPR)</label><input id="productPrice" name="price" type="number" min="0" step="1" required value="${esc(product?.price ?? "")}"></div><div class="field"><label for="productCategory">Category</label><input id="productCategory" name="category" value="${esc(product?.category || "Uncategorized")}"></div><div class="field"><label for="productAliases">Aliases (comma separated)</label><input id="productAliases" name="aliases" value="${esc((product?.aliases || []).join(", "))}"></div><div class="field wide"><label for="productDescription">Description</label><textarea id="productDescription" name="description" rows="3">${esc(product?.description || "")}</textarea></div><div class="field"><label><input name="available" type="checkbox" ${product?.available !== false ? "checked" : ""}> Available to order</label></div></div><div id="productError" class="error"></div></form>`;
+
+            function editCustomization() {
+                const body = `<form id="customizationForm"><div class="form-grid"><div class="field"><label>Name</label><input name="name" required placeholder="Extra cheese"></div><div class="field"><label>Category</label><select name="category"><option>extra</option><option>removal</option><option>preparation</option><option>spice</option><option>packaging</option><option>instruction</option></select></div><div class="field"><label>Price (NPR, blank if uncertain)</label><input name="price" type="number" min="0" step="1"></div><div class="field"><label><input name="available" type="checkbox" checked> Available</label></div></div><div id="customizationError" class="error"></div></form>`;
                 openModal(
-                    product ? "Edit product" : "Add product",
+                    "Add customization",
                     body,
-                    '<button class="btn secondary" data-close>Cancel</button><button class="btn" id="saveProduct">Save product</button>',
+                    '<button class="btn secondary" data-close>Cancel</button><button class="btn" id="saveCustomization">Save</button>',
                 );
-                $("#saveProduct").addEventListener("click", async () => {
-                    const form = $("#productForm");
-                    if (!form.reportValidity()) return;
-                    const fd = new FormData(form);
-                    const payload = {
-                        name: fd.get("name"),
-                        price: Number(fd.get("price")),
-                        category: fd.get("category"),
-                        aliases: fd
-                            .get("aliases")
-                            .split(",")
-                            .map(s => s.trim())
-                            .filter(Boolean),
-                        description: fd.get("description"),
-                        available: fd.has("available"),
-                    };
+                $("#saveCustomization").addEventListener("click", async () => {
+                    const form = $("#customizationForm");
+                    const data = Object.fromEntries(new FormData(form));
+                    data.available = form.elements.available.checked;
+                    data.price = data.price === "" ? null : Number(data.price);
                     try {
-                        await api(product ? `/api/products/${id}` : "/api/products", {
-                            method: product ? "PUT" : "POST",
-                            body: JSON.stringify(payload),
-                        });
+                        await api("/api/customizations", { method: "POST", body: JSON.stringify(data) });
                         closeModal();
-                        toast("Product saved. Bot menu updated.");
-                        await loadProducts();
+                        toast("Customization saved");
+                        loadCustomizations();
                     } catch (error) {
-                        $("#productError").textContent = error.message;
+                        $("#customizationError").textContent = error.message;
                     }
                 });
             }
-            async function archiveProduct(id) {
-                const product = state.products.find(p => p.id === id);
-                if (!product || product.archived) return;
-                if (!confirm(`Archive ${product.name}? Existing orders are unchanged.`)) return;
+            (async () => {
                 try {
-                    await api(`/api/products/${id}`, { method: "DELETE" });
-                    toast("Product archived");
-                    loadProducts();
-                } catch (error) {
-                    toast(error.message);
+                    const session = await api("/api/admin/session");
+                    if (session.authenticated) showApp();
+                    else {
+                        showLogin();
+                        if (!session.configured)
+                            $("#loginError").textContent =
+                                "Admin login is not configured. Set ADMIN_PASSWORD_HASH and ADMIN_SESSION_SECRET in .env.";
+                    }
+                } catch {
+                    showLogin();
                 }
-            }
-            async function restoreProduct(id) {
-                try {
-                    await api(`/api/products/${id}/restore`, { method: "POST", body: "{}" });
-                    toast("Product restored");
-                    loadProducts();
-                } catch (error) {
-                    toast(error.message);
-                }
-            }
-
+            })();
             $$(".nav button").forEach(button => button.addEventListener("click", () => setPage(button.dataset.page)));
             $$("[data-goto]").forEach(button => button.addEventListener("click", () => setPage(button.dataset.goto)));
             $("#dateRange").addEventListener("change", () => loadDashboard());
@@ -1409,6 +1354,7 @@
                     showLogin();
                 }
             })();
+            $("#addCustomization").addEventListener("click", editCustomization);
         </script>
     </body>
 </html>

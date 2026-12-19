@@ -178,6 +178,27 @@ class DashboardIntegrationTests(unittest.TestCase):
         finally:
             database_module.LEGACY_ORDERS = original_path
 
+    def test_accept_and_reject_status_lifecycle(self):
+        self.client.post("/api/admin/login", json={"password": "test-password-123"})
+        cart = Cart()
+        process_customer_message(cart, "chicken momo 1")
+        cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Bijaypur, Dharan"
+        cart.address_validated = True
+        cart.customer_phone = "9779800000099"
+        cart.contact_confirmed = True
+        cart.customer_name = "Status Customer"
+        order = db.create_order(cart, cart.customer_phone, cart.customer_name)
+        with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)):
+            accepted = self.client.patch(f"/api/orders/{order['order_id']}", json={"status": "accepted"})
+            rejected = self.client.patch(f"/api/orders/{order['order_id']}", json={"status": "rejected", "rejection_reason": "Kitchen closed"})
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(rejected.status_code, 200)
+        detail = self.client.get(f"/api/orders/{order['order_id']}").json()
+        self.assertEqual(detail["status"], "rejected")
+        self.assertEqual(detail["rejection_reason"], "Kitchen closed")
+
 
 if __name__ == "__main__":
     unittest.main()
