@@ -155,7 +155,16 @@ class Cart:
     def total(self, items=None, database=None):
         products = items if items is not None else current_products(database)
         prices = {item["name"]: item["price"] for item in products}
-        return sum(prices[name] * quantity for name, quantity in self.items.items() if name in prices)
+        customization_total = 0
+        option_lookup = {str(option["name"]).casefold(): option for option in database.list_customizations(include_unavailable=False)} if hasattr(database, "list_customizations") else {}
+        base_total = sum(prices[name] * quantity for name, quantity in self.items.items() if name in prices)
+        for name, quantity in self.items.items():
+            custom = self.item_customizations.get(name, {})
+            for extra in custom.get("selected_extras", []):
+                option = option_lookup.get(str(extra).casefold())
+                if option and option.get("price") is not None:
+                    customization_total += int(option["price"])
+        return base_total + customization_total
 
     def summary(self, items=None, database=None, include_customer=False):
         products = items if items is not None else current_products(database)
@@ -175,11 +184,24 @@ class Cart:
             product = by_name.get(name)
             if product:
                 lines.append(f"{quantity}x {name} – NPR {product['price'] * quantity} (NPR {product['price']} each)")
-        lines.extend([f"TOTAL: NPR {self.total(products)}", f"Delivery/Pickup: {self.delivery}"])
+                custom = self.item_customizations.get(name, {})
+                for extra in custom.get("selected_extras", []):
+                    lines.append(f"  + Extra: {extra}")
+                for removed in custom.get("removed_ingredients", []):
+                    lines.append(f"  - No: {removed}")
+                for pref in custom.get("preparation_preferences", []):
+                    lines.append(f"  Preparation: {pref}")
+                for pref in custom.get("packaging_preferences", []):
+                    lines.append(f"  Packaging: {pref}")
+                if custom.get("special_instructions"):
+                    lines.append(f"  Instructions: {custom['special_instructions']}")
+        lines.extend([f"TOTAL: NPR {self.total(products, database)}", f"Delivery/Pickup: {self.delivery}"])
         if self.address:
             lines.append(f"Address: {self.address}")
         if self.special_instructions:
             lines.append(f"Special instructions: {self.special_instructions}")
+        if self.general_note:
+            lines.append(f"General note: {self.general_note}")
         return "\n".join(lines)
 
 
@@ -549,7 +571,7 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         cart.customer_name = name_match.group(1).strip()
         if cart.state == "collecting_customer_details":
             return _next_checkout_question(cart, repository), None
-        return f"Thik cha, {cart.customer_name} naam save gare.", None
+        return f"Thik cha, {cart.customer_name} नाम save gare.", None
 
     phone = re.search(r"(?<!\d)(?:\+?977[- ]?)?\d[\d -]{6,13}\d(?!\d)", stripped)
     if phone and not _product_mentions(stripped, items):
@@ -561,6 +583,54 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
                 return _next_checkout_question(cart, repository), None
 
     mentions = _product_mentions(stripped, items)
+    custom_target = _customization_target(cart)
+    custom = _ensure_item_customization(cart, custom_target) if custom_target else None
+
+    if re.search(r"\b(extra|thap|more)\b", normalized) and re.search(r"sauce|cheese|chutney|ingredient|extra", stripped, re.I):
+        known = repository.list_customizations(include_unavailable=False) if hasattr(repository, "list_customizations") else []
+        option = next((entry for entry in known if re.search(rf"(?<!\w){re.escape(entry['name'])}(?!\w)", stripped, re.I)), None)
+        if not option:
+            for common_name in ("extra sauce", "extra cheese", "extra chutney"):
+                if re.search(common_name, stripped, re.I):
+                    option = next((entry for entry in known if common_name.split("extra ", 1)[1] in entry["name"].casefold()), None)
+        if option and custom:
+            custom["selected_extras"] = list(dict.fromkeys([*custom["selected_extras"], option["name"]]))
+            return f"Huss hajur, {option['name']} add gare hai.", None
+        if custom:
+            return "Maaf garnuhola, yo customization admin le configure gareko chaina. I did not add an extra charge.", None
+
+    if re.search(r"\b(no|without|nahalnu|nahalne|remove|hata)\b", normalized) and custom:
+        remove_match = re.search(r"(?:no|without|nahalnu|nahalne|remove|hata)\s+([a-zA-Z\u0900-\u097f ]+)", stripped, re.I)
+        if remove_match:
+            removed = re.split(r"\b(hai|haina|pani|please)\b", remove_match.group(1), maxsplit=1, flags=re.I)[0].strip()
+            if removed:
+                custom["removed_ingredients"] = list(dict.fromkeys([*custom["removed_ingredients"], removed]))
+                return f"Huss, {removed} nahalne bhanera note gare.", None
+
+    if re.search(r"extra spicy|ali spicy|piro|spicy|tikha", stripped, re.I) and custom:
+        custom["preparation_preferences"] = list(dict.fromkeys([*custom["preparation_preferences"], "Extra spicy"]))
+        return "Huss hajur, extra spicy banaune bhanera note gare.", None
+
+    if re.search(r"separate|alag|alagai|pack.*separate", stripped, re.I) and custom:
+        custom["packaging_preferences"] = list(dict.fromkeys([*custom["packaging_preferences"], "Pack separately"]))
+        return "Huss, separate rakhne bhanera note gare.", None
+
+    if re.search(r"general note|order note|special instructions?|cook.*note", stripped, re.I):
+        note_match = re.search(r"(?:general note|order note|special instructions?|cook.*note)\s*[:=-]?\s*(.+)", stripped, re.I)
+        if note_match:
+            cart.general_note = note_match.group(1).strip()[:1000]
+            return "General order note save gare.", None
+
+    if cart.pending_question == "momo_quantity":
+        quantity = extract_quantity(normalized)
+        if not _quantity_tokens(normalized) or not 1 <= quantity <= 99:
+            return "Kati plate chahinchha? 1 dekhi 99 samma quantity pathaunu na.", None
+        product = next((item for item in items if item["name"] == cart.last_item), None)
+        cart.pending_question = ""
+        if product:
+            cart.add(product, quantity)
+            return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items)}", None
+
     generic_family = None
     generic_match = None
     for family, pattern in (("momo", r"(?<!\w)momo(?:s)?(?!\w)"), ("chowmein", r"(?<!\w)chow\s*mein|chowmin(?!\w)")):
@@ -657,10 +727,19 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
 
 
 def format_owner_notification(order: dict) -> str:
-    item_lines = [
-        f"{item['quantity']}x {item['name']} – NPR {item['line_total']} (NPR {item['unit_price']} each)"
-        for item in order["items"]
-    ]
+    item_lines = []
+    for item in order["items"]:
+        item_lines.append(f"{item['quantity']}x {item['name']} – NPR {item['line_total']} (NPR {item['unit_price']} each)")
+        for extra in item.get("selected_extras", []):
+            item_lines.append(f"  Extra: {extra}")
+        for removed in item.get("removed_ingredients", []):
+            item_lines.append(f"  No: {removed}")
+        for pref in item.get("preparation_preferences", []):
+            item_lines.append(f"  Preparation: {pref}")
+        for pref in item.get("packaging_preferences", []):
+            item_lines.append(f"  Packaging: {pref}")
+        if item.get("special_instructions"):
+            item_lines.append(f"  Instructions: {item['special_instructions']}")
     return "\n".join([
         "NEW ORDER – ISHMARTSHOP", "", f"Order ID: {order['order_id']}", "",
         f"Customer: {order.get('customer_name') or 'Not provided'}",
@@ -669,6 +748,7 @@ def format_owner_notification(order: dict) -> str:
         f"Delivery/Pickup: {order.get('fulfillment', order.get('delivery', 'Not specified'))}",
         f"Address: {order.get('address') or 'Not applicable'}",
         f"Special instructions: {order.get('special_instructions') or 'None'}",
+        f"General note: {order.get('general_note') or 'None'}",
     ])
 
 
@@ -719,3 +799,23 @@ def apply_extracted_intent(cart, intent, database=None):
     if action == "remove":
         return cart.summary(items), None
     return "Cart update bhayo:\n" + cart.summary(items), None
+
+
+def _customization_target(cart):
+    if cart.last_item in cart.items:
+        return cart.last_item
+    if len(cart.items) == 1:
+        return next(iter(cart.items))
+    return ""
+
+
+def _ensure_item_customization(cart, name):
+    if not name:
+        return None
+    return cart.item_customizations.setdefault(name, {
+        "selected_extras": [],
+        "removed_ingredients": [],
+        "preparation_preferences": [],
+        "packaging_preferences": [],
+        "special_instructions": "",
+    })

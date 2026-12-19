@@ -1,10 +1,16 @@
+from datetime import datetime, timezone
+
+
 def ensure_column(connection, table, column, definition):
     columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
     if column not in columns:
         connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
-def migrate_customizations(connection, utc_now):
+def migrate_customizations(connection, utc_now=None):
+    if utc_now is None:
+        utc_now = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
+
     connection.executescript("""
         CREATE TABLE IF NOT EXISTS customization_options (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

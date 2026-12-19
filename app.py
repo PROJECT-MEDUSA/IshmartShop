@@ -49,17 +49,21 @@ from database import db
 
 ADMIN_HTML = Path(__file__).resolve().parent / "static" / "admin.html"
 WAHA_URL = "http://localhost:3000"
-WAHA_KEY = os.environ["WAHA_API_KEY"]
+WAHA_KEY = os.getenv("WAHA_API_KEY", "")
 WAHA_SESSION = os.getenv("WAHA_SESSION", "")
 SHOP_OWNER_PHONE = os.getenv("SHOP_OWNER_PHONE", "")
 MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
+client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
 app = FastAPI()
 login_attempts: dict[str, list[float]] = {}
 
 
 def ask_ai(text: str, cart: Cart) -> dict:
+    if client is None:
+        return {"intent": "unknown"}
+
     prompt = f"""
 You extract customer intent for IshmartShop. Return only JSON with this shape:
 {{"intent":"add|set_quantity|remove|cart|total|checkout|unknown|reply",
@@ -125,6 +129,9 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
             answer, action = apply_extracted_intent(cart, extracted, db)
 
     if action == "confirm":
+        cart.confirmation_key = hashlib.sha256(
+            f"{chat_id}:{cart.summary(database=db, include_customer=True)}".encode("utf-8")
+        ).hexdigest()
         try:
             order = db.create_order(cart, cart.customer_phone, cart.customer_name)
         except (ValueError, sqlite3.IntegrityError) as exc:
@@ -143,6 +150,9 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
                 print("Owner notification not sent: SHOP_OWNER_PHONE is not configured")
             suffix = "" if SHOP_OWNER_PHONE else " Owner notification is not configured."
             answer = f"Pakkai! Order confirmed bhayo. Order ID: {order['order_id']}.{suffix}"
+    cart.confirmation_key = hashlib.sha256(
+        f"{chat_id}:{cart.summary(database=db, include_customer=True)}".encode("utf-8")
+    ).hexdigest()
 
     cart.save(db, chat_id)
 
@@ -252,12 +262,28 @@ async def order_detail_api(order_id: str, request: Request):
 async def update_order_api(order_id: str, request: Request):
     require_admin(request)
     payload = await request.json()
+    status = str(payload.get("status", ""))
+    rejection_reason = str(payload.get("rejection_reason", ""))
     try:
-        order = db.update_status(order_id, str(payload.get("status", "")))
+        order = db.update_status(order_id, status, rejection_reason)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+
+    messages = {
+        "accepted": "Hajur ko order accept bhayo! Ahile prepare gardai chhau.",
+        "rejected": "Maaf garnuhola hajur, hajur ko order ahile accept garna sakiyena." + (f" {rejection_reason.strip()}" if rejection_reason.strip() else ""),
+        "preparing": "Hajur ko order prepare gariraheko cha.",
+        "ready": "Hajur ko order tayari bhayo.",
+        "out_for_delivery": "Hajur ko order delivery ma pathaiyo.",
+        "delivered": "Hajur ko order delivered bhayo. Dhanyabad!",
+        "cancelled": "Hajur ko order cancel bhayo.",
+    }
+    if status in messages and order.get("customer_phone"):
+        chat_id = normalize_nepal_phone(order["customer_phone"]) + "@c.us"
+        sent = await send_text(chat_id, f"{messages[status]}\nOrder ID: {order_id}")
+        db.mark_notification_sent(order_id, sent)
     return order
 
 
@@ -320,10 +346,52 @@ async def restore_product_api(product_id: int, request: Request):
     return {"restored": True}
 
 
+@app.get("/api/customizations")
+async def customizations_api(request: Request):
+    require_admin(request)
+    return db.list_customizations()
+
+
+@app.post("/api/customizations")
+async def create_customization_api(request: Request):
+    require_admin(request)
+    payload = await request.json()
+    try:
+        return db.save_customization(payload)
+    except (ValueError, sqlite3.IntegrityError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/customizations/{option_id}")
+async def update_customization_api(option_id: int, request: Request):
+    require_admin(request)
+    payload = await request.json()
+    try:
+        return db.save_customization(payload, option_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Customization not found") from exc
+    except (ValueError, sqlite3.IntegrityError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/customizations/{option_id}")
+async def delete_customization_api(option_id: int, request: Request):
+    require_admin(request)
+    if not db.delete_customization(option_id):
+        raise HTTPException(status_code=404, detail="Customization not found")
+    return {"deleted": True}
+
+
 @app.post("/waha")
 @app.post("/webhook/waha")
 async def waha(req: Request, bg: BackgroundTasks):
-    data = await req.json()
+    try:
+        data = await req.json()
+    except Exception:
+        return {"ok": True, "ignored": "invalid_json"}
+    if not isinstance(data, dict):
+        return {"ok": True, "ignored": "invalid_payload"}
+
     p = data.get("payload") or data
 
     chat_id = p.get("from") or p.get("chatId") or p.get("chat_id") or ""

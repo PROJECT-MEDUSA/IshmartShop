@@ -150,7 +150,7 @@ class Database:
             )
             self._seed_test_menu(db)
             self._migrate_legacy_orders(db)
-            migrate_customizations(db)  # Run custom migrations
+            migrate_customizations(db, utc_now)  # Run custom migrations
 
     def load_customer_cart(self, customer_key):
         with self.connection() as db:
