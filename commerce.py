@@ -1,4 +1,5 @@
 import re
+from difflib import SequenceMatcher
 
 from database import db, normalize_phone
 
@@ -855,38 +856,55 @@ def apply_extracted_intent(cart, intent, database=None):
     return "Cart update bhayo:\n" + cart.summary(items), None
 
 
-def is_greeting(text):
-    normalized = re.sub(r"[^a-zA-Z\u0900-\u097f ]", " ", str(text).strip()).strip().casefold()
+def classify_customer_intent(text: str, database=None):
+    """Classify a customer message into menu-safe ordering intents."""
+    repository = database or db
+    normalized = str(text or "").strip().casefold()
     if not normalized:
-        return False
-    first = normalized.split()[0]
-    return first in {"hi", "hello", "hey", "namaste", "namaskar", "hola", "good"}
+        return {"intent": "UNCLEAR_ITEM", "product": ""}
 
+    if _matches(r"\b(show|see|send|dekha|dekhau|patha|herna|menu|hamro menu)\b|मेनु", normalized):
+        return {"intent": "MENU_REQUEST", "product": ""}
 
-def suggest_available_alternatives(repository, limit=3):
-    products = current_products(repository)
-    if not products:
-        return "No items are available right now."
-    names = [product["name"] for product in products[:limit]]
-    if len(names) == 1:
-        return f"Would you like to try {names[0]} instead?"
-    return "Would you like to try " + ", ".join(names[:-1]) + f" or {names[-1]} instead?"
+    items = current_products(repository)
+    known_mentions = _product_mentions(normalized, items)
+    if known_mentions:
+        if re.search(r"\b(extra|thap|pineapple|jalapeno|jalapeño|topping|sauce|cheese|chutney|spicy)\b", normalized):
+            return {"intent": "CUSTOMIZATION_REQUEST", "product": known_mentions[0][2]["name"]}
+        return {"intent": "AVAILABLE_ITEM", "product": known_mentions[0][2]["name"]}
 
+    unclear_markers = (
+        r"\b(something|kehi|kek|ek chiz|ek kura|anything|that|yo|tyo|konai|thaha chaina)\b",
+        r"(केहि|कुनै|के हो|बुझेन|मालुम|थाहा)",
+    )
+    if any(re.search(marker, normalized) for marker in unclear_markers):
+        return {"intent": "UNCLEAR_ITEM", "product": ""}
 
-def detect_unavailable_request(text, repository):
-    normalized = str(text).strip().casefold()
-    if not ORDER_REQUEST_PATTERN.search(normalized) and not _quantity_tokens(normalized):
-        return None
+    request_context = (
+        ORDER_REQUEST_PATTERN.search(normalized)
+        or re.search(r"\b(cha|chha|pauxa|paucha|available|chahiyo|chahincha)\b|\?$", normalized)
+    )
+    if not request_context:
+        return {"intent": "UNCLEAR_ITEM", "product": ""}
 
-    known_items = current_products(repository)
-    known_mentions = _product_mentions(normalized, known_items)
-    generic_matches = re.search(r"(?<!\w)(momo|momoa|chowmein|fried\s*rice|milk\s*tea|cold\s*drink|coke|fries)(?!\w)", normalized)
-    if known_mentions or generic_matches:
-        return None
+    candidate_patterns = (
+        r"\b([a-zA-Z][a-zA-Z0-9 -]{2,35})\s+(?:order|chahiyo|chahincha|dinus|deu|cha|chha)\b",
+        r"(?:want|need|gimme|get|order|khannu|khana|chahiyo)\s+(?:[a-zA-Z]+\s+)?([a-zA-Z][a-zA-Z0-9 -]{2,35})",
+        r"\b(?:dai|didi|mam|sir|hajur)\b\s+([a-zA-Z][a-zA-Z0-9 -]{2,30})\s+(?:cha|chha)",
+    )
+    for pattern in candidate_patterns:
+        match = re.search(pattern, normalized, re.I)
+        if match:
+            candidate = re.sub(r"\b(?:please|pls|dai|didi|sir|mam|hajur|euta|dui|tin|plate|piece|packet)\b", " ", match.group(1), flags=re.I)
+            candidate = re.sub(r"\s+", " ", candidate).strip(" -")
+            if len(candidate) >= 3:
+                return {"intent": "UNAVAILABLE_ITEM", "product": candidate[:50]}
 
     words = re.findall(r"[a-zA-Z]+", normalized)
-    subject_words = [word for word in words if word not in STOP_SUBJECT_WORDS]
-    if not subject_words:
-        return None
-    candidate = " ".join(subject_words[:4])
-    return candidate if len(candidate) >= 3 else None
+    subject_words = [word for word in words if word.casefold() not in STOP_SUBJECT_WORDS]
+    if subject_words:
+        candidate = " ".join(subject_words[:4])
+        if len(candidate) >= 3:
+            return {"intent": "UNAVAILABLE_ITEM", "product": candidate[:50]}
+
+    return {"intent": "UNCLEAR_ITEM", "product": ""}
