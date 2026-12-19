@@ -8,8 +8,7 @@ WORKFLOW_STATES = {
     "awaiting_customer_confirmation", "confirmed", "cancelled",
 }
 SERVICE_AREA_MESSAGE = (
-    "Sorry dai, ahile hami Dharan ma matra delivery garna sakchhau. "
-    "Tapai ko thau ma service available chaina."
+    "Maaf garnuhola hajur, ahile hami Dharan bhitra matra delivery garna sakchhau."
 )
 KNOWN_OUTSIDE_AREAS = (
     "Itahari", "Biratnagar", "Inaruwa", "Kathmandu", "Birtamod", "Damak",
@@ -145,12 +144,20 @@ class Cart:
         prices = {item["name"]: item["price"] for item in products}
         return sum(prices[name] * quantity for name, quantity in self.items.items() if name in prices)
 
-    def summary(self, items=None, database=None):
+    def summary(self, items=None, database=None, include_customer=False):
         products = items if items is not None else current_products(database)
         by_name = {item["name"]: item for item in products}
         if not self.items:
             return "Your cart is empty."
         lines = ["Tapai ko current cart:"]
+        if include_customer:
+            lines = [
+                "Thik chha hajur! Hajur ko order confirm garnu agadi details heram hai:",
+                f"Naam: {self.customer_name}",
+                f"Contact: {self.customer_phone}",
+                f"Address: {self.address}",
+                "Order:",
+            ]
         for name, quantity in self.items.items():
             product = by_name.get(name)
             if product:
@@ -246,9 +253,43 @@ def _matches(pattern, text):
     return re.search(pattern, text, re.I) is not None
 
 
+def _verified_sender_phone(sender_id):
+    value = str(sender_id or "").strip()
+    if not value.endswith("@c.us"):
+        return ""
+    digits = re.sub(r"\D", "", value.rsplit("@", 1)[0])
+    if len(digits) == 10 and digits.startswith(("97", "98")):
+        return "977" + digits
+    if len(digits) == 13 and digits.startswith(("97797", "97798")):
+        return digits
+    return ""
+
+
+def _normalize_customer_phone(value):
+    digits = re.sub(r"\D", "", str(value or ""))
+    if len(digits) == 10 and digits.startswith(("97", "98")):
+        return "977" + digits
+    if len(digits) == 13 and digits.startswith(("97797", "97798")):
+        return digits
+    return ""
+
+
+def _is_full_name(value):
+    parts = re.findall(r"[A-Za-z\u0900-\u097f]+", str(value or ""))
+    return len(parts) >= 2
+
+
+def _has_specific_address(address):
+    detail_patterns = (
+        r"\b(?:ward|wada)\s*[0-9०-९]+\b", r"\b(?:house|ghar)\s*(?:no\.?|number|#)?\s*[0-9०-९]+\b",
+        r"\b(?:tole|tol|chowk|chok|road|marg|street|galli|near|beside|opposite|landmark)\b",
+        r"(?:वडा\s*[0-9०-९]+|टोल|चोक|मार्ग|सडक|गल्ली|घर\s*(?:नं|नम्बर))",
+    )
+    return any(re.search(pattern, address, re.I) for pattern in detail_patterns)
+
+
 def _service_area_status(address, repository):
-    areas = repository.get_business_setting("service_areas", ["Dharan"])
-    areas = [str(area).strip() for area in areas if str(area).strip()]
+    areas = ["Dharan"]
     folded = address.casefold()
     def contains_location(area):
         names = [area, *LOCATION_SCRIPT_ALIASES.get(area.casefold(), ())]
@@ -268,10 +309,7 @@ def _service_area_status(address, repository):
 
 
 def _area_rejection(repository):
-    areas = repository.get_business_setting("service_areas", ["Dharan"])
-    if [str(area).casefold() for area in areas] == ["dharan"]:
-        return SERVICE_AREA_MESSAGE
-    return f"Sorry dai, ahile hami {', '.join(areas)} ma matra delivery garna sakchhau. Tapai ko thau ma service available chaina."
+    return SERVICE_AREA_MESSAGE
 
 
 def _next_checkout_question(cart, repository):
@@ -289,28 +327,34 @@ def _next_checkout_question(cart, repository):
     if not cart.fulfillment_confirmed:
         cart.pending_question = "fulfillment"
         return "Delivery ki pickup garnuhunchha?"
-    if cart.delivery == "Delivery" and not cart.address_validated:
+    if not cart.address_validated:
         cart.pending_question = "address"
-        return "Delivery address ra Dharan ko kun area ho pathaunu na."
+        if cart.delivery == "Delivery":
+            return "Hajur ko delivery location kata ho? Dharan bhitra ko exact address wa landmark pathaunu hola."
+        return "Order complete garna hajur ko location wa exact address/landmark pani dinu hola."
     cart.pending_question = ""
     cart.state = "awaiting_customer_confirmation"
     cart.awaiting_confirmation = True
-    return cart.summary(database=repository) + "\n\nOrder confirm garna 'confirm' lekhnu na, wa change bhaye bhannuhos."
+    return cart.summary(database=repository, include_customer=True) + "\n\nKe yo details sabai thik chha hajur? Confirm garnu hola, wa kehi change bhaye bhannuhos."
 
 
 def _save_address(cart, address, repository, city_reply=False):
-    candidate = f"{cart.address_candidate}, {address}".strip(", ") if city_reply and cart.address_candidate else address.strip()
+    candidate = f"{cart.address_candidate}, {address}".strip(", ") if (city_reply or cart.pending_question == "address") and cart.address_candidate else address.strip()
     status = _service_area_status(candidate, repository)
-    if status == "outside":
+    if status == "outside" and cart.delivery == "Delivery":
         cart.address = ""
         cart.address_validated = False
         cart.address_candidate = ""
         cart.pending_question = "address"
         return _area_rejection(repository)
-    if status == "ambiguous":
+    if status == "ambiguous" and cart.delivery == "Delivery":
         cart.address_candidate = candidate
         cart.pending_question = "city"
-        return "Yo address kun city wa municipality ma parcha? Dharan ho bhane Dharan confirm garnuhos."
+        return "Hajur ko delivery location kun city/municipality ma parcha? Hami ahile Dharan bhitra matra delivery garchhau."
+    if not _has_specific_address(candidate):
+        cart.address_candidate = candidate
+        cart.pending_question = "address"
+        return "Yo area ali general bhayo hajur. Ward/house number, tole, chowk, wa najik ko landmark dinu hola."
     cart.address = candidate
     cart.address_candidate = ""
     cart.address_validated = True
@@ -322,7 +366,10 @@ def _handle_pending_answer(cart, text, repository):
     answer = text.strip()
     pending = cart.pending_question
     if pending == "name":
-        cart.customer_name = re.sub(r"^(?:my name is|mero naam|naam)\s*[:=-]?\s*", "", answer, flags=re.I).strip()
+        name = re.sub(r"^(?:my name is|mero naam|naam)\s*[:=-]?\s*", "", answer, flags=re.I).strip()
+        if not _is_full_name(name):
+            return "Hajur ko full name dinu hola, first ra last name sahit."
+        cart.customer_name = name
         cart.pending_question = ""
         return _next_checkout_question(cart, repository)
     if pending == "contact":
@@ -332,11 +379,11 @@ def _handle_pending_answer(cart, text, repository):
                 cart.pending_question = "contact"
                 return "Contact number pathaunu na."
         else:
-            digits = re.sub(r"\D", "", answer)
-            if len(digits) < 7 or len(digits) > 15:
+            phone = _normalize_customer_phone(answer)
+            if not phone:
                 cart.pending_question = "contact"
-                return "Valid contact number pathaunu na, wa WhatsApp number nai use garna 'yes' lekhnu."
-            cart.customer_phone = normalize_phone(digits)
+                return "Hajur ko valid Nepal mobile number (+977 sahit) dinu hola, wa WhatsApp number nai use garna 'yes' lekhnu."
+            cart.customer_phone = phone
             cart.contact_confirmed = True
         cart.pending_question = ""
         return _next_checkout_question(cart, repository)
@@ -367,7 +414,7 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
     normalized = stripped.casefold()
     items = current_products(repository)
     if sender_phone and not cart.customer_phone:
-        cart.customer_phone = normalize_phone(sender_phone)
+        cart.customer_phone = _verified_sender_phone(sender_phone)
 
     if CANCEL_PATTERN.search(normalized):
         cart.clear("cancelled")
@@ -375,7 +422,8 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
 
     if cart.state == "awaiting_customer_confirmation":
         if POSITIVE_PATTERN.search(normalized):
-            if cart.items and cart.customer_name and cart.customer_phone and (cart.delivery != "Delivery" or cart.address_validated):
+            if (cart.items and _is_full_name(cart.customer_name) and cart.customer_phone
+                    and cart.contact_confirmed and cart.fulfillment_confirmed and cart.address_validated):
                 return None, "confirm"
         if _matches(r"\b(no|nai|hoina|edit|change|correct)\b|होइन", normalized):
             cart.state = "adding_items"
@@ -433,8 +481,13 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             return _next_checkout_question(cart, repository), None
         return "Pickup set gare. Aru kehi add garne ki order checkout garne?", None
     if _matches(r"\b(delivery|deliver|ghar samma|lyau)\b", normalized):
+        changed_from_pickup = cart.delivery != "Delivery"
         cart.delivery = "Delivery"
         cart.fulfillment_confirmed = True
+        if changed_from_pickup:
+            cart.address = ""
+            cart.address_candidate = ""
+            cart.address_validated = False
         if cart.state == "collecting_customer_details":
             return _next_checkout_question(cart, repository), None
         return "Delivery set gare. Dharan ko delivery address checkout bela magchhu.", None
