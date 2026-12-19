@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,8 +39,20 @@ class Database:
         connection.execute("PRAGMA journal_mode = WAL")
         return connection
 
+    @contextmanager
+    def connection(self):
+        connection = self.connect()
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def initialize(self):
-        with self.connect() as db:
+        with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS categories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,7 +143,7 @@ class Database:
             self._migrate_legacy_orders(db)
 
     def load_customer_cart(self, customer_key):
-        with self.connect() as db:
+        with self.connection() as db:
             row = db.execute("SELECT state_json FROM customer_carts WHERE customer_key=?", (str(customer_key),)).fetchone()
             if not row:
                 return None
@@ -140,14 +153,14 @@ class Database:
                 return None
 
     def save_customer_cart(self, customer_key, state):
-        with self.connect() as db:
+        with self.connection() as db:
             db.execute("""
                 INSERT INTO customer_carts(customer_key, state_json, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(customer_key) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at
             """, (str(customer_key), json.dumps(state, ensure_ascii=False), utc_now()))
 
     def get_business_setting(self, setting_key, default=None):
-        with self.connect() as db:
+        with self.connection() as db:
             row = db.execute("SELECT value_json FROM business_settings WHERE setting_key=?", (setting_key,)).fetchone()
             if not row:
                 return default
@@ -157,7 +170,7 @@ class Database:
                 return default
 
     def set_business_setting(self, setting_key, value):
-        with self.connect() as db:
+        with self.connection() as db:
             db.execute("""
                 INSERT INTO business_settings(setting_key, value_json, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(setting_key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
@@ -212,6 +225,8 @@ class Database:
         for key, old in legacy.items():
             customer_phone = normalize_phone(old.get("customer_chat_id", "")) or f"legacy-{key}"
             now = old.get("created_at") or utc_now()
+            old_status = old.get("status", "pending")
+            status = "pending" if old_status in {"confirmed", "pending_customer", "pending_owner"} else old_status
             db.execute("INSERT OR IGNORE INTO customers(phone, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
                        (customer_phone, old.get("customer_name", ""), now, now))
             customer_id = db.execute("SELECT id FROM customers WHERE phone = ?", (customer_phone,)).fetchone()[0]
@@ -223,7 +238,7 @@ class Database:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 order_id, customer_id, customer_phone, old.get("customer_name", ""),
-                old.get("status", "pending"), int(old.get("total", 0)), old.get("delivery", "Not specified"),
+                status, int(old.get("total", 0)), old.get("delivery", "Not specified"),
                 old.get("address", ""), old.get("special_instructions", ""), int(bool(old.get("notification_sent"))), now, now,
             ))
             row = db.execute("SELECT id FROM orders WHERE order_id = ?", (order_id,)).fetchone()
@@ -234,7 +249,7 @@ class Database:
                         VALUES (?, ?, ?, ?, ?)
                     """, (row[0], item.get("name", "Unknown"), int(item.get("quantity", 1)),
                           int(item.get("unit_price", 0)), int(item.get("line_total", 0))))
-                db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, NULL, ?, ?)", (row[0], old.get("status", "pending"), now))
+                db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, NULL, ?, ?)", (row[0], status, now))
             db.execute("INSERT OR IGNORE INTO schema_migrations(name, completed_at) VALUES ('legacy_orders_json', ?)", (utc_now(),))
 
     def list_products(self, include_archived=False):
@@ -245,7 +260,7 @@ class Database:
         if not include_archived:
             query += " WHERE p.archived = 0"
         query += " ORDER BY c.name, p.name"
-        with self.connect() as db:
+        with self.connection() as db:
             return [self._product_dict(row) for row in db.execute(query)]
 
     @staticmethod
@@ -265,7 +280,7 @@ class Database:
         if price < 0:
             raise ValueError("Price must be zero or greater")
         now = utc_now()
-        with self.connect() as db:
+        with self.connection() as db:
             category_id = self._category_id(db, product.get("category", "Uncategorized"))
             aliases = json.dumps(product.get("aliases", []), ensure_ascii=False)
             if product_id is None:
@@ -289,12 +304,12 @@ class Database:
             return self._product_dict(row)
 
     def archive_product(self, product_id):
-        with self.connect() as db:
+        with self.connection() as db:
             cursor = db.execute("UPDATE products SET archived=1, updated_at=? WHERE id=? AND archived=0", (utc_now(), product_id))
             return cursor.rowcount > 0
 
     def restore_product(self, product_id):
-        with self.connect() as db:
+        with self.connection() as db:
             cursor = db.execute("UPDATE products SET archived=0, updated_at=? WHERE id=? AND archived=1", (utc_now(), product_id))
             return cursor.rowcount > 0
 
@@ -307,7 +322,7 @@ class Database:
         if cart.delivery == "Delivery" and (not cart.address.strip() or not cart.address_validated):
             raise ValueError("A validated delivery address is required")
         now = utc_now()
-        with self.connect() as db:
+        with self.connection() as db:
             db.execute("INSERT INTO customers(phone, name, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE customers.name END, updated_at=excluded.updated_at",
                        (phone, customer_name, now, now))
             customer_id = db.execute("SELECT id FROM customers WHERE phone=?", (phone,)).fetchone()[0]
@@ -351,11 +366,11 @@ class Database:
                 db.close()
 
     def mark_notification_sent(self, order_id, sent):
-        with self.connect() as db:
+        with self.connection() as db:
             db.execute("UPDATE orders SET notification_sent=?, updated_at=? WHERE order_id=?", (int(bool(sent)), utc_now(), order_id))
 
     def claim_webhook(self, event_key):
-        with self.connect() as db:
+        with self.connection() as db:
             cursor = db.execute("INSERT OR IGNORE INTO processed_webhook_events(event_key, processed_at) VALUES (?, ?)", (str(event_key), utc_now()))
             db.execute("DELETE FROM processed_webhook_events WHERE processed_at < datetime('now', '-7 days')")
             return cursor.rowcount == 1
@@ -369,7 +384,7 @@ class Database:
             clauses.append("date(created_at) <= date(?)")
             params.append(date_to)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        with self.connect() as db:
+        with self.connection() as db:
             totals = db.execute(f"""
                 SELECT COUNT(*) AS orders,
                     SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed,
@@ -437,7 +452,7 @@ class Database:
             clauses.append("date(o.created_at) <= date(?)")
             params.append(date_to)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        with self.connect() as db:
+        with self.connection() as db:
             return self._order_rows(db, where, params, query=query, status=status)
 
     def update_status(self, order_id, status):
@@ -445,7 +460,7 @@ class Database:
         if status not in allowed:
             raise ValueError("Invalid order status")
         now = utc_now()
-        with self.connect() as db:
+        with self.connection() as db:
             row = db.execute("SELECT id, status FROM orders WHERE order_id=?", (order_id,)).fetchone()
             if not row:
                 return None
@@ -460,7 +475,7 @@ class Database:
         if query:
             condition = "WHERE c.name LIKE ? OR c.phone LIKE ?"
             params = [f"%{query}%", f"%{query}%"]
-        with self.connect() as db:
+        with self.connection() as db:
             return [dict(row) for row in db.execute(f"""
                 SELECT c.id, c.name, c.phone, COUNT(o.id) AS total_orders,
                     COALESCE(SUM(CASE WHEN o.status='completed' THEN o.total ELSE 0 END), 0) AS completed_spending,
@@ -470,7 +485,7 @@ class Database:
             """, params)]
 
     def customer_detail(self, customer_id):
-        with self.connect() as db:
+        with self.connection() as db:
             row = db.execute("SELECT id, name, phone, created_at FROM customers WHERE id=?", (customer_id,)).fetchone()
             if not row:
                 return None

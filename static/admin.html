@@ -1192,7 +1192,7 @@
                 $("[data-dismiss]").addEventListener("click", e => {
                     if (e.target === e.currentTarget) closeModal();
                 });
-                $$('[data-close]').forEach(button => button.addEventListener('click', closeModal));
+                $$("[data-close]").forEach(button => button.addEventListener("click", closeModal));
             }
             function closeModal() {
                 $("#modalRoot").replaceChildren();

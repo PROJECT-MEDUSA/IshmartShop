@@ -3,94 +3,147 @@ import re
 from database import db, normalize_phone
 
 
-def current_products():
-    return [product for product in db.list_products() if product["available"]]
+WORKFLOW_STATES = {
+    "browsing", "adding_items", "collecting_customer_details",
+    "awaiting_customer_confirmation", "confirmed", "cancelled",
+}
+SERVICE_AREA_MESSAGE = (
+    "Sorry dai, ahile hami Dharan ma matra delivery garna sakchhau. "
+    "Tapai ko thau ma service available chaina."
+)
+KNOWN_OUTSIDE_AREAS = (
+    "Itahari", "Biratnagar", "Inaruwa", "Kathmandu", "Birtamod", "Damak",
+    "Urlabari", "Tarahara", "Kakarbhitta", "Lahan", "Rajbiraj", "Ilam", "Bhedetar",
+)
+NUMBER_WORDS = {
+    "euta": 1, "uta": 1, "ek": 1, "one": 1, "a": 1, "an": 1,
+    "dui": 2, "duiota": 2, "two": 2, "tin": 3, "teen": 3, "three": 3,
+    "char": 4, "chaar": 4, "four": 4, "panch": 5, "paanch": 5, "five": 5,
+    "chha": 6, "saat": 7, "aath": 8, "nau": 9, "das": 10,
+    "एक": 1, "दुई": 2, "तीन": 3, "चार": 4, "पाँच": 5, "पाच": 5,
+}
+POSITIVE_PATTERN = re.compile(r"\b(yes|yeah|yep|ho|haan|hajur|thik cha|pakkai|confirm)\b|हुन्छ|हो", re.I)
+CANCEL_PATTERN = re.compile(r"\b(cancel|radd|band gara|order cancel)\b|रद्द", re.I)
+CHECKOUT_PATTERN = re.compile(r"\b(check ?out|place order|order gara|confirm order|order confirm|finalize)\b|अर्डर गर", re.I)
+QUESTION_PATTERN = re.compile(r"\b(available|cha ki|cha\?|paucha|pauxa|price kati|kasto cha)\b|\?$", re.I)
 
 
-def normalize_alias(text: str) -> str:
-    text = text.lower()
-    replacements = {
-        "coke": "cold drink", "coca cola": "cold drink", "soft drink": "cold drink",
-        "alu": "french", "fries": "french fries", "chiya": "milk tea",
-    }
-    for old, new in replacements.items():
-        text = re.sub(rf"\b{re.escape(old)}\b", new, text)
-    return " ".join(text.split())
+def current_products(database=None):
+    repository = database or db
+    return [product for product in repository.list_products() if product["available"] and not product["archived"]]
 
 
-def find_item(text: str, items=None):
-    items = items if items is not None else current_products()
-    normalized = normalize_alias(text)
-    matches = []
-    for item in items:
-        names = [item["name"].lower(), *item.get("aliases", [])]
-        for name in names:
-            name = normalize_alias(name)
-            if re.search(rf"(?:^|[^a-z0-9]){re.escape(name)}(?:[^a-z0-9]|$)", normalized):
-                matches.append((len(name), item))
-                break
-    return max(matches, key=lambda match: match[0])[1] if matches else None
-
-
-def extract_quantity(text: str) -> int:
-    match = re.search(r"\b(\d+)\b", text)
-    if match:
-        return max(1, int(match.group(1)))
-    words = {"euta": 1, "ek": 1, "one": 1, "dui": 2, "two": 2, "tin": 3, "three": 3,
-             "char": 4, "chaar": 4, "four": 4}
-    for word, quantity in words.items():
-        if re.search(rf"\b{word}\b", text.lower()):
-            return quantity
-    return 1
+def customer_identity(chat_id):
+    value = str(chat_id or "").strip()
+    phone = normalize_phone(value.split("@", 1)[0])
+    return f"wa:{phone}" if phone else f"wa:{value}"
 
 
 class Cart:
     def __init__(self):
         self.items = {}
-        self.delivery = "Not specified"
+        self.delivery = "Delivery"
         self.address = ""
+        self.address_candidate = ""
+        self.address_validated = False
         self.special_instructions = ""
         self.customer_name = ""
+        self.customer_phone = ""
+        self.contact_confirmed = False
+        self.state = "browsing"
+        self.pending_question = ""
         self.awaiting_confirmation = False
+        self.last_item = ""
+
+    @classmethod
+    def from_dict(cls, state):
+        cart = cls()
+        for key, value in (state or {}).items():
+            if hasattr(cart, key):
+                setattr(cart, key, value)
+        cart.items = {str(name): int(quantity) for name, quantity in cart.items.items() if int(quantity) > 0}
+        if cart.state not in WORKFLOW_STATES:
+            cart.state = "browsing"
+        cart.awaiting_confirmation = cart.state == "awaiting_customer_confirmation"
+        return cart
+
+    def to_dict(self):
+        return {
+            "items": self.items,
+            "delivery": self.delivery,
+            "address": self.address,
+            "address_candidate": self.address_candidate,
+            "address_validated": self.address_validated,
+            "special_instructions": self.special_instructions,
+            "customer_name": self.customer_name,
+            "customer_phone": self.customer_phone,
+            "contact_confirmed": self.contact_confirmed,
+            "state": self.state,
+            "pending_question": self.pending_question,
+            "awaiting_confirmation": self.awaiting_confirmation,
+            "last_item": self.last_item,
+        }
+
+    @classmethod
+    def load(cls, repository, chat_id):
+        state = repository.load_customer_cart(customer_identity(chat_id))
+        return cls.from_dict(state) if state else cls()
+
+    def save(self, repository, chat_id):
+        repository.save_customer_cart(customer_identity(chat_id), self.to_dict())
 
     def add(self, item, quantity=1):
-        self.items[item["name"]] = self.items.get(item["name"], 0) + quantity
-        self.awaiting_confirmation = False
+        name = item["name"]
+        self.items[name] = self.items.get(name, 0) + quantity
+        self.last_item = name
+        self._changed()
 
     def set_quantity(self, item, quantity):
         if quantity <= 0:
             self.items.pop(item["name"], None)
         else:
             self.items[item["name"]] = quantity
-        self.awaiting_confirmation = False
+        self.last_item = item["name"]
+        self._changed()
 
     def remove(self, item):
         self.items.pop(item["name"], None)
-        self.awaiting_confirmation = False
+        self.last_item = item["name"]
+        self._changed()
 
-    def clear(self):
+    def _changed(self):
+        self.state = "adding_items" if self.items else "browsing"
+        self.awaiting_confirmation = False
+        self.pending_question = ""
+
+    def clear(self, state="cancelled"):
         self.items.clear()
-        self.delivery = "Not specified"
+        self.delivery = "Delivery"
         self.address = ""
+        self.address_candidate = ""
+        self.address_validated = False
         self.special_instructions = ""
+        self.state = state
+        self.pending_question = ""
         self.awaiting_confirmation = False
+        self.last_item = ""
 
-    def total(self, items=None):
-        items = items if items is not None else current_products()
-        prices = {item["name"]: item["price"] for item in items}
+    def total(self, items=None, database=None):
+        products = items if items is not None else current_products(database)
+        prices = {item["name"]: item["price"] for item in products}
         return sum(prices[name] * quantity for name, quantity in self.items.items() if name in prices)
 
-    def summary(self, items=None):
-        items = items if items is not None else current_products()
-        by_name = {item["name"]: item for item in items}
+    def summary(self, items=None, database=None):
+        products = items if items is not None else current_products(database)
+        by_name = {item["name"]: item for item in products}
         if not self.items:
             return "Your cart is empty."
-        lines = ["Complete order summary:"]
+        lines = ["Tapai ko current cart:"]
         for name, quantity in self.items.items():
             product = by_name.get(name)
             if product:
                 lines.append(f"{quantity}x {name} – NPR {product['price'] * quantity} (NPR {product['price']} each)")
-        lines.extend([f"TOTAL: NPR {self.total(items)}", f"Delivery/Pickup: {self.delivery}"])
+        lines.extend([f"TOTAL: NPR {self.total(products)}", f"Delivery/Pickup: {self.delivery}"])
         if self.address:
             lines.append(f"Address: {self.address}")
         if self.special_instructions:
@@ -98,82 +151,305 @@ class Cart:
         return "\n".join(lines)
 
 
-def menu_text():
-    products = current_products()
+def _alias_variants(alias):
+    alias = str(alias).strip().lower()
+    variants = {alias}
+    replacements = {
+        "chicken": ("chiken", "chickn"),
+        "chowmein": ("chow mein", "chowmin"),
+        "momo": ("momos",),
+        "cold drinks": ("cold drink", "coke", "coca cola", "soft drink"),
+        "cold drink": ("cold drinks", "coke", "coca cola", "soft drink"),
+        "french fries": ("fries", "alu fries"),
+        "milk tea": ("chiya", "tea"),
+    }
+    for source, choices in replacements.items():
+        if source in alias:
+            variants.update(alias.replace(source, choice) for choice in choices)
+    return variants
+
+
+def _product_mentions(text, items):
+    candidates = []
+    for item in items:
+        aliases = {item["name"], *item.get("aliases", [])}
+        for alias in aliases:
+            for variant in _alias_variants(alias):
+                phrase = r"\s+".join(re.escape(part) for part in variant.split())
+                for match in re.finditer(rf"(?<!\w){phrase}(?!\w)", text, re.I):
+                    candidates.append((match.start(), match.end(), item))
+    candidates.sort(key=lambda hit: (hit[0], -(hit[1] - hit[0])))
+    selected = []
+    for candidate in candidates:
+        if any(candidate[0] < current[1] and candidate[1] > current[0] for current in selected):
+            continue
+        selected.append(candidate)
+    return selected
+
+
+def find_item(text: str, items=None, database=None):
+    products = items if items is not None else current_products(database)
+    mentions = _product_mentions(text, products)
+    return max(mentions, key=lambda hit: hit[1] - hit[0])[2] if mentions else None
+
+
+def _quantity_tokens(text):
+    translated = text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))
+    matches = [(int(match.group(1)), match.start(), match.end()) for match in re.finditer(r"(?<!\w)(\d+)(?!\w)", translated)]
+    words_pattern = "|".join(re.escape(word) for word in sorted(NUMBER_WORDS, key=len, reverse=True))
+    matches.extend((quantity, match.start(), match.end()) for match in re.finditer(rf"(?<!\w)({words_pattern})(?!\w)", translated, re.I)
+                   for word, quantity in NUMBER_WORDS.items() if match.group(1).lower() == word.lower())
+    return sorted(matches, key=lambda token: token[1])
+
+
+def extract_quantity(text: str) -> int:
+    tokens = _quantity_tokens(text)
+    return tokens[-1][0] if tokens else 1
+
+
+def _quantities_for_mentions(text, mentions):
+    quantities = []
+    previous_end = 0
+    for index, (start, end, _item) in enumerate(mentions):
+        before = text[previous_end:start]
+        quantity_tokens = _quantity_tokens(before)
+        if not quantity_tokens:
+            next_start = mentions[index + 1][0] if index + 1 < len(mentions) else len(text)
+            quantity_tokens = _quantity_tokens(text[end:next_start])
+        quantities.append(quantity_tokens[-1][0] if quantity_tokens else 1)
+        previous_end = end
+    return quantities
+
+
+def menu_text(database=None):
+    products = current_products(database)
     if not products:
         return "No products are currently available. Ask the shop to confirm the menu."
-    lines = ["Current available menu (live from the admin database):"]
-    for product in products:
-        lines.append(f"- {product['name']} – NPR {product['price']}")
-    return "\n".join(lines)
+    return "\n".join(["Current available menu (live from the admin database):"] + [
+        f"- {product['name']} – NPR {product['price']}" for product in products
+    ])
 
 
-CANCEL_PATTERN = re.compile(r"\b(cancel|radd|hataideu|band gara)\b", re.I)
-CONFIRM_PATTERN = re.compile(r"\b(confirm|confirmed|pakkai|yes|haan|thik cha|order gara|confirm gara)\b", re.I)
+def _matches(pattern, text):
+    return re.search(pattern, text, re.I) is not None
 
 
-def process_customer_message(cart: Cart, text: str):
+def _service_area_status(address, repository):
+    areas = repository.get_business_setting("service_areas", ["Dharan"])
+    areas = [str(area).strip() for area in areas if str(area).strip()]
+    folded = address.casefold()
+    if any(re.search(rf"(?<!\w){re.escape(area.casefold())}(?!\w)", folded) for area in areas):
+        return "inside"
+    if any(re.search(rf"(?<!\w){re.escape(area.casefold())}(?!\w)", folded) for area in KNOWN_OUTSIDE_AREAS):
+        return "outside"
+    explicit = re.search(r"(?:city|municipality|nagarpalika|municipality ho|city ho)\s*[:=-]?\s*([\w\u0900-\u097f -]+)", address, re.I)
+    if explicit:
+        location = explicit.group(1).strip().split(",", 1)[0].split(" ward", 1)[0].strip()
+        if location:
+            return "inside" if any(area.casefold() == location.casefold() for area in areas) else "outside"
+    if re.search(r"धरान", address):
+        return "inside" if any(area.casefold() in {"dharan", "धरान"} for area in areas) else "outside"
+    return "ambiguous"
+
+
+def _area_rejection(repository):
+    areas = repository.get_business_setting("service_areas", ["Dharan"])
+    if [str(area).casefold() for area in areas] == ["dharan"]:
+        return SERVICE_AREA_MESSAGE
+    return f"Sorry dai, ahile hami {', '.join(areas)} ma matra delivery garna sakchhau. Tapai ko thau ma service available chaina."
+
+
+def _next_checkout_question(cart, repository):
+    cart.state = "collecting_customer_details"
+    cart.awaiting_confirmation = False
+    if not cart.customer_name:
+        cart.pending_question = "name"
+        return "Order complete garna tapai ko full name ke ho?"
+    if not cart.customer_phone:
+        cart.pending_question = "contact"
+        return "Contact number pathaunu na."
+    if not cart.contact_confirmed:
+        cart.pending_question = "contact"
+        return f"WhatsApp ko {cart.customer_phone} number nai use garum? Confirm garnuhos, wa arko number pathaunuhos."
+    if cart.delivery == "Delivery" and not cart.address_validated:
+        cart.pending_question = "address"
+        return "Delivery address ra Dharan ko kun area ho pathaunu na."
+    cart.pending_question = ""
+    cart.state = "awaiting_customer_confirmation"
+    cart.awaiting_confirmation = True
+    return cart.summary(database=repository) + "\n\nOrder confirm garna 'confirm' lekhnu na, wa change bhaye bhannuhos."
+
+
+def _save_address(cart, address, repository, city_reply=False):
+    candidate = f"{cart.address_candidate}, {address}".strip(", ") if city_reply and cart.address_candidate else address.strip()
+    status = _service_area_status(candidate, repository)
+    if status == "outside":
+        cart.address = ""
+        cart.address_validated = False
+        cart.address_candidate = ""
+        cart.pending_question = "address"
+        return _area_rejection(repository)
+    if status == "ambiguous":
+        cart.address_candidate = candidate
+        cart.pending_question = "city"
+        return "Yo address kun city wa municipality ma parcha? Dharan ho bhane Dharan confirm garnuhos."
+    cart.address = candidate
+    cart.address_candidate = ""
+    cart.address_validated = True
+    cart.pending_question = ""
+    return _next_checkout_question(cart, repository)
+
+
+def _handle_pending_answer(cart, text, repository):
+    answer = text.strip()
+    pending = cart.pending_question
+    if pending == "name":
+        cart.customer_name = re.sub(r"^(?:my name is|mero naam|naam)\s*[:=-]?\s*", "", answer, flags=re.I).strip()
+        cart.pending_question = ""
+        return _next_checkout_question(cart, repository)
+    if pending == "contact":
+        if POSITIVE_PATTERN.search(answer):
+            cart.contact_confirmed = bool(cart.customer_phone)
+            if not cart.contact_confirmed:
+                cart.pending_question = "contact"
+                return "Contact number pathaunu na."
+        else:
+            digits = re.sub(r"\D", "", answer)
+            if len(digits) < 7 or len(digits) > 15:
+                cart.pending_question = "contact"
+                return "Valid contact number pathaunu na, wa WhatsApp number nai use garna 'yes' lekhnu."
+            cart.customer_phone = normalize_phone(digits)
+            cart.contact_confirmed = True
+        cart.pending_question = ""
+        return _next_checkout_question(cart, repository)
+    if pending == "city":
+        return _save_address(cart, answer, repository, city_reply=True)
+    if pending == "address":
+        return _save_address(cart, answer, repository)
+    return None
+
+
+def process_customer_message(cart: Cart, text: str, database=None, sender_phone=""):
+    repository = database or db
     stripped = text.strip()
-    normalized = stripped.lower()
-    items = current_products()
+    normalized = stripped.casefold()
+    items = current_products(repository)
+    if sender_phone and not cart.customer_phone:
+        cart.customer_phone = normalize_phone(sender_phone)
 
     if CANCEL_PATTERN.search(normalized):
-        cart.clear()
+        cart.clear("cancelled")
         return "Order cancel gareko cha. Cart empty bhaisakyo.", None
 
-    if cart.awaiting_confirmation:
-        if CONFIRM_PATTERN.search(normalized):
-            if not cart.items:
-                return "Your cart is empty.", None
+    if cart.state == "awaiting_customer_confirmation":
+        if POSITIVE_PATTERN.search(normalized):
+            if cart.items and cart.customer_name and cart.customer_phone and (cart.delivery != "Delivery" or cart.address_validated):
+                return None, "confirm"
+        if _matches(r"\b(no|nai|hoina|edit|change|correct)\b|होइन", normalized):
+            cart.state = "adding_items"
             cart.awaiting_confirmation = False
-            return None, "confirm"
-        if re.search(r"\b(no|nai|chaina|hoina|edit|change|correct)\b", normalized):
-            cart.awaiting_confirmation = False
+            cart.pending_question = ""
             return "Thek cha, ke change garne?", None
 
-    if re.search(r"\b(total|kati bhayo|kati bho|bill|jamma)\b", normalized):
-        return (f"Your current total is NPR {cart.total(items)}." if cart.items else "Your cart is empty."), None
+    if cart.state == "collecting_customer_details" and cart.pending_question:
+        detail_answer = _handle_pending_answer(cart, stripped, repository)
+        if detail_answer:
+            return detail_answer, None
 
-    if re.search(r"\b(menu|available|paucha|pau)\b", normalized):
-        return menu_text(), None
+    if _matches(r"\b(total|kati bhayo|kati bho|kati cha|bill|jamma)\b|जम्मा|कति", normalized):
+        return (f"Tapai ko current total NPR {cart.total(items)} ho." if cart.items else "Your cart is empty."), None
 
-    if re.search(r"\b(delivery|deliver|ghar samma|pickup|takeaway|take away|lyau)\b", normalized):
-        cart.delivery = "Delivery" if re.search(r"delivery|deliver|ghar samma|lyau", normalized) else "Pickup"
-        return f"Delivery/Pickup set: {cart.delivery}. Address xa bhane pathaunu na.", None
+    if _matches(r"\b(what have i ordered|what is in my cart|my cart|cart|mero order|order ma|order dekha|k k bhayo|k k cha|summary)\b|मेरो अर्डर|के के", normalized):
+        return cart.summary(items), None
 
-    address_match = re.search(r"(?:address|location|thau|ghar)\s*(?:[:=-]|ho)?\s*(.+)", stripped, re.I)
-    if address_match:
-        cart.address = address_match.group(1).strip()
+    if _matches(r"\b(menu|available|paucha|pauxa|menu dekha)\b", normalized):
+        return menu_text(repository), None
+
+    if _matches(r"\b(pickup|takeaway|take away)\b", normalized):
+        cart.delivery = "Pickup"
+        cart.address = ""
+        cart.address_candidate = ""
+        cart.address_validated = False
+        if cart.state == "collecting_customer_details":
+            return _next_checkout_question(cart, repository), None
+        return "Pickup set gare. Aru kehi add garne ki order checkout garne?", None
+    if _matches(r"\b(delivery|deliver|ghar samma|lyau)\b", normalized):
         cart.delivery = "Delivery"
-        return "Address add gare hai.", None
+        if cart.state == "collecting_customer_details":
+            return _next_checkout_question(cart, repository), None
+        return "Delivery set gare. Dharan ko delivery address checkout bela magchhu.", None
 
-    instructions_match = re.search(r"(?:special instructions?|note|khas)\s*(?:[:=-]|bhan)?\s*(.+)", stripped, re.I)
+    instructions_match = re.search(r"(?:special instructions?|note|khas)\s*[:=-]?\s*(.+)", stripped, re.I)
     if instructions_match:
         cart.special_instructions = instructions_match.group(1).strip()
-        return "Special instructions add gare.", None
+        return "Special instructions save gare.", None
 
     name_match = re.search(r"(?:mero naam|my name is|name is|naam)\s*(?:ho)?\s*[:=-]?\s*(.+)", stripped, re.I)
     if name_match:
         cart.customer_name = name_match.group(1).strip()
-        return f"Thik cha, naam {cart.customer_name} save gare.", None
+        if cart.state == "collecting_customer_details":
+            return _next_checkout_question(cart, repository), None
+        return f"Thik cha, {cart.customer_name} naam save gare.", None
 
-    item = find_item(stripped, items)
-    if item:
-        quantity = extract_quantity(stripped)
-        if re.search(r"\b(remove|hata|delete|minus)\b", normalized):
-            cart.remove(item)
-            return f"{item['name']} cart bata hataiyo.", None
-        if re.search(r"\b(set|change|parivartan)\b", normalized):
-            cart.set_quantity(item, quantity)
-            return f"Huss! {item['name']} quantity {quantity} set gare.", None
-        cart.add(item, quantity)
-        return f"Huss dai 😄 {quantity} x {item['name']} add gare hai.", None
+    phone = re.search(r"(?<!\d)(?:\+?977[- ]?)?\d[\d -]{6,13}\d(?!\d)", stripped)
+    if phone and not _product_mentions(stripped, items):
+        digits = re.sub(r"\D", "", phone.group(0))
+        if 7 <= len(digits) <= 15:
+            cart.customer_phone = normalize_phone(digits)
+            cart.contact_confirmed = True
+            if cart.state == "collecting_customer_details":
+                return _next_checkout_question(cart, repository), None
 
-    if re.search(r"\b(summary|cart|order dekha|ready|confirm|complete|checkout)\b", normalized):
+    mentions = _product_mentions(stripped, items)
+    if not mentions and re.search(r"(?<!\w)momo(?:s)?(?!\w)", normalized):
+        momo_items = [item for item in items if "momo" in item["name"].casefold()]
+        in_cart = [item for item in momo_items if item["name"] in cart.items]
+        if len(in_cart) == 1:
+            match = re.search(r"(?<!\w)momo(?:s)?(?!\w)", normalized)
+            mentions = [(match.start(), match.end(), in_cart[0])]
+        elif momo_items:
+            choices = ", ".join(item["name"] for item in momo_items)
+            return f"Kun momo chahiyeko ho: {choices}?", None
+    if mentions and QUESTION_PATTERN.search(stripped):
+        product = mentions[0][2]
+        return f"Ho, {product['name']} available cha. NPR {product['price']} ho. Order garnu huncha?", None
+
+    if mentions:
+        quantities = _quantities_for_mentions(stripped, mentions)
+        if any(quantity <= 0 or quantity > 99 for quantity in quantities):
+            return "Quantity 1 dekhi 99 samma hunuparcha. Kati ota chahinchha?", None
+        if _matches(r"\b(remove|delete|minus|hata|hataideu|nikal)\b|हटाउ", normalized):
+            removed = []
+            for _start, _end, product in mentions:
+                cart.remove(product)
+                removed.append(product["name"])
+            return f"{', '.join(removed)} cart bata hataiyo.\n{cart.summary(items)}", None
+        set_quantity = _matches(r"\b(set|change|quantity|qty|parivartan|banaideu|make it|to)\b", normalized)
+        changed = []
+        for (_start, _end, product), quantity in zip(mentions, quantities):
+            if set_quantity and product["name"] in cart.items:
+                cart.set_quantity(product, quantity)
+                changed.append(f"{quantity}x {product['name']}")
+            else:
+                cart.add(product, quantity)
+                changed.append(f"{quantity}x {product['name']}")
+        if len(changed) == 1:
+            return f"Huss, {changed[0]} cart ma add/update bhayo.\n{cart.summary(items)}", None
+        return "Huss, cart update bhayo:\n" + "\n".join(changed) + f"\nTOTAL: NPR {cart.total(items)}", None
+
+    if _matches(r"\b(another|one more|arko|ajhai euta|add gara|add gar)\b", normalized) and cart.last_item:
+        product = next((item for item in items if item["name"] == cart.last_item), None)
+        if product:
+            cart.add(product, 1)
+            return f"Huss, 1x {product['name']} थपियो.\n{cart.summary(items)}", None
+
+    if CHECKOUT_PATTERN.search(normalized) or _matches(r"\b(confirm|checkout|complete order)\b", normalized):
         if not cart.items:
-            return "Your cart is empty.", None
-        cart.awaiting_confirmation = True
-        return cart.summary(items) + "\n\nConfirm garna 'confirm' lekhnu na, wa change bhaye bhannuhos.", None
+            return "Your cart is empty. Ke order garnu huncha?", None
+        return _next_checkout_question(cart, repository), None
+
+    if _matches(r"\b(confirm|pakkai|yes|haan|ho)\b", normalized) and cart.items and cart.state != "awaiting_customer_confirmation":
+        return _next_checkout_question(cart, repository), None
 
     return None, None
 
@@ -196,3 +472,43 @@ def format_owner_notification(order: dict) -> str:
 
 def normalize_nepal_phone(phone: str) -> str:
     return normalize_phone(phone)
+
+
+def apply_extracted_intent(cart, intent, database=None):
+    """Apply only structured menu choices that Python can validate against live products."""
+    repository = database or db
+    items = current_products(repository)
+    action = str(intent.get("intent", "unknown")).lower()
+    if action in {"cart", "total", "checkout"}:
+        prompts = {"cart": "mero order ma k k cha", "total": "total kati bho", "checkout": "checkout"}
+        return process_customer_message(cart, prompts[action], repository)
+    if action not in {"add", "set_quantity", "remove"}:
+        return "Ali clear bhayena, kun item ra kati quantity chahiyeko ho?", None
+    entries = intent.get("items")
+    if not isinstance(entries, list) or not entries:
+        return "Kun menu item chahiyeko ho? Menu bata naam pathaunu na.", None
+    resolved = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return "Item bujhina. Menu ko exact item name pathaunu na.", None
+        label = str(entry.get("product", "")).strip().casefold()
+        product = next((item for item in items if label == item["name"].casefold() or any(label == str(alias).casefold() for alias in item.get("aliases", []))), None)
+        if not product:
+            return f"{entry.get('product', 'Yo item')} menu ma bhetiyena. Kun item bhannubhayeko?", None
+        try:
+            quantity = int(entry.get("quantity", 1))
+        except (TypeError, ValueError):
+            return "Quantity bujhina. Kati ota chahinchha?", None
+        if not 1 <= quantity <= 99:
+            return "Quantity 1 dekhi 99 samma hunuparcha.", None
+        resolved.append((product, quantity))
+    for product, quantity in resolved:
+        if action == "remove":
+            cart.remove(product)
+        elif action == "set_quantity":
+            cart.set_quantity(product, quantity)
+        else:
+            cart.add(product, quantity)
+    if action == "remove":
+        return cart.summary(items), None
+    return "Cart update bhayo:\n" + cart.summary(items), None

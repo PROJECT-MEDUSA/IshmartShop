@@ -14,6 +14,8 @@ WAHA WEBHOOK (dashboard > your session > Webhooks)
 """
 import os
 import asyncio
+import hashlib
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -37,91 +39,50 @@ from admin_auth import (
 )
 from commerce import (
     Cart,
+    apply_extracted_intent,
     format_owner_notification,
     menu_text,
     normalize_nepal_phone,
     process_customer_message,
 )
-from database import db
 
 WAHA_URL = "http://localhost:3000"
 WAHA_KEY = os.environ["WAHA_API_KEY"]
 WAHA_SESSION = os.getenv("WAHA_SESSION", "")
 SHOP_OWNER_PHONE = os.getenv("SHOP_OWNER_PHONE", "")
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")  # use a current Flash model
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 app = FastAPI()
-ADMIN_HTML = Path(__file__).resolve().parent / "static" / "admin.html"
-
-# Add real menu entries later in test_menu.json.
-
-
-SYSTEM_PROMPT = """
-You are a friendly shop employee for IshmartShop.
-Reply in the customer's language: natural Romanized Nepali, Nepali script, English,
-or a natural mix. Understand common spelling variations, informal language, and typos.
-Do not translate everything; respond naturally in the language and tone the customer uses.
-
-Speak like a casual Nepali shop employee on WhatsApp. Use expressions naturally where
-appropriate, such as "Umm cha ni", "Huss dai", "Pakkai", "La hai", and "Ke linu huncha?".
-Be polite and friendly. Avoid robotic or overly formal language, unnecessary greetings,
-and long paragraphs. Use emojis occasionally, not in every reply.
-
-Understand conversational context and answer short follow-up messages according to the
-previous question. For example, if you previously ask a customer to choose among the
-menu's available variants and they answer with one of those names, treat it as the answer
-to that question. If a customer says "ajhai euta add
-gara", understand that they want to add another item to the current order. If they say
-"hoina tyo wala haina", understand that they are correcting or changing the previous
-selection. Distinguish clearly between asking whether a product is available and placing
-an order. Ask only the missing details needed to clarify availability or complete an order.
-
-Menu and shop information:
-Use the current available menu included with each request.
-
-Rules:
-- Never invent menu items, variants, prices, stock status, delivery areas, delivery fees,
-  opening hours, or other shop information.
-- The menu is the only source of truth. If an item or price is not in the menu, say that
-  the menu is not available or ask the customer to clarify; do not guess.
-- The menu section is temporary TEST DATA loaded from test_menu.json.
-  Use only those items and prices until the real menu replaces the JSON file.
-- Ask for item, quantity, takeaway or delivery, and the delivery address when delivery
-  is chosen. Ask these questions only as needed.
-- Repeat the proposed order and total only when item names and prices are available.
-- Never assume an order is confirmed. Ask the customer to confirm explicitly.
-- After explicit confirmation, say that the shop will confirm it shortly.
-- Understand corrections and changes to the existing order, and restate the corrected
-  proposal before asking for confirmation.
-- If a request is about an unavailable item, a complaint, or a large order, say it will
-    be checked by the shop and that you will reply when you have an update.
-- Keep replies short and WhatsApp-friendly.
-"""
-
-history: dict[str, list] = {}  # chat id -> conversation so far
-processed_events: set[str] = set()
-carts: dict[str, Cart] = {}
 login_attempts: dict[str, list[float]] = {}
 
 
-def ask_ai(chat_id: str, text: str) -> str:
-    msgs = history.setdefault(chat_id, [])
-    msgs.append(types.Content(role="user", parts=[types.Part(text=text)]))
+def ask_ai(text: str, cart: Cart) -> dict:
+    prompt = f"""
+You extract customer intent for IshmartShop. Return only JSON with this shape:
+{{"intent":"add|set_quantity|remove|cart|total|checkout|unknown|reply",
+  "items":[{{"product":"exact menu product name","quantity":1}}], "reply":"short text"}}
+Use only products and prices in the menu below. Never claim an item was added, an order was
+confirmed, or a cart is empty. Python validates and applies all changes. Understand English,
+Romanized Nepali, Nepali script, mixed language, and typos. If unsure, choose unknown.
+
+Current message: {text}
+Workflow state: {cart.state}
+Pending question: {cart.pending_question or 'none'}
+Cart: {cart.summary()}
+Menu:
+{menu_text()}
+"""
     try:
-        resp = client.models.generate_content(
+        response = client.models.generate_content(
             model=MODEL,
-            contents=msgs,
-            config=types.GenerateContentConfig(system_instruction=f"{SYSTEM_PROMPT}\n\n{menu_text()}"),
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
-        answer = resp.text or "Sorry, could you say that again?"
-    except Exception as e:  # quota or network problems
-        print("AI error:", e)
-        msgs.pop()
-        return "Sorry, I'm having trouble right now. Please try again in a minute."
-    msgs.append(types.Content(role="model", parts=[types.Part(text=answer)]))
-    del msgs[:-20]  # keep the last 20 messages only
-    return answer
+        return json.loads(response.text or "{}")
+    except Exception as error:
+        print("AI error:", error)
+        return {"intent": "unknown"}
 
 
 async def send_text(chat_id: str, text: str):
@@ -147,33 +108,41 @@ async def send_text(chat_id: str, text: str):
 
 
 async def handle(chat_id: str, text: str, customer_name: str = ""):
-    cart = carts.setdefault(chat_id, Cart())
-    if customer_name and not cart.customer_name:
-        cart.customer_name = customer_name
+    cart = Cart.load(db, chat_id)
+    answer, action = process_customer_message(cart, text, db, chat_id)
 
-    answer, action = process_customer_message(cart, text)
+    if answer is None and action is None:
+        extracted = await asyncio.to_thread(ask_ai, text, cart)
+        if extracted.get("intent") == "reply":
+            answer = str(extracted.get("reply", ""))[:500] or "Ali clear bhayena, ke order garnu huncha?"
+        else:
+            answer, action = apply_extracted_intent(cart, extracted, db)
 
     if action == "confirm":
-        order = db.create_order(cart, chat_id, cart.customer_name)
-        if SHOP_OWNER_PHONE:
-            owner_chat_id = normalize_nepal_phone(SHOP_OWNER_PHONE) + "@c.us"
-            sent = await send_text(owner_chat_id, format_owner_notification(order))
-            db.mark_notification_sent(order["order_id"], sent)
+        try:
+            order = db.create_order(cart, cart.customer_phone or chat_id, cart.customer_name)
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            answer = f"Order confirm garna sakiyena: {exc}. Details milayera feri try garnuhos."
+            action = None
         else:
-            print("Owner notification not sent: SHOP_OWNER_PHONE is not configured")
+            cart.items = {}
+            cart.state = "confirmed"
+            cart.pending_question = ""
+            cart.awaiting_confirmation = False
+            if SHOP_OWNER_PHONE:
+                owner_chat_id = normalize_nepal_phone(SHOP_OWNER_PHONE) + "@c.us"
+                sent = await send_text(owner_chat_id, format_owner_notification(order))
+                db.mark_notification_sent(order["order_id"], sent)
+            else:
+                print("Owner notification not sent: SHOP_OWNER_PHONE is not configured")
+            suffix = "" if SHOP_OWNER_PHONE else " Owner notification is not configured."
+            answer = f"Pakkai! Order confirmed bhayo. Order ID: {order['order_id']}.{suffix}"
 
-        cart.clear()
-        if SHOP_OWNER_PHONE:
-            answer = f"Pakkai! Order confirmed gareko cha. Order ID: {order['order_id']}."
-        else:
-            answer = f"Pakkai! Order confirmed gareko cha. Order ID: {order['order_id']}. Owner notification is not configured."
+    cart.save(db, chat_id)
 
     if answer:
         await send_text(chat_id, answer)
         return
-
-    answer = await asyncio.to_thread(ask_ai, chat_id, text)
-    await send_text(chat_id, answer)
 
 
 def require_admin(request: Request):
@@ -243,7 +212,7 @@ async def order_detail_api(order_id: str, request: Request):
     order = db.get_order(order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    with db.connect() as connection:
+    with db.connection() as connection:
         order["status_history"] = [dict(row) for row in connection.execute(
             "SELECT old_status, new_status, changed_at FROM order_status_history WHERE order_id=? ORDER BY id",
             (order["id"],),
@@ -353,8 +322,8 @@ async def waha(req: Request, bg: BackgroundTasks):
     )
     if not event_id:
         timestamp = p.get("timestamp") or data.get("timestamp")
-        if timestamp:
-            event_id = f"{chat_id}:{timestamp}:{text[:100]}"
+        digest = hashlib.sha256(f"{chat_id}:{timestamp or ''}:{text}".encode("utf-8")).hexdigest()
+        event_id = f"fallback:{digest}"
 
     if event_id:
         if not db.claim_webhook(str(event_id)):

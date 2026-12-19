@@ -1,0 +1,171 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from commerce import Cart, process_customer_message
+from database import Database
+
+
+class WhatsAppOrderingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "shop.sqlite3"
+        self.db = Database(self.db_path)
+        self.phone = "9705974665@c.us"
+        self.last_order = None
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def send(self, text, repository=None):
+        repository = repository or self.db
+        cart = Cart.load(repository, self.phone)
+        answer, action = process_customer_message(cart, text, repository, self.phone)
+        if action == "confirm":
+            self.last_order = repository.create_order(cart, cart.customer_phone, cart.customer_name)
+            cart.items = {}
+            cart.state = "confirmed"
+            cart.awaiting_confirmation = False
+            cart.pending_question = ""
+            answer = f"Order confirmed: {self.last_order['order_id']}"
+        cart.save(repository, self.phone)
+        return answer
+
+    def add_sample_cart(self):
+        return self.send("dai 2 plate chicken momo ra 1 cold drink")
+
+    def complete_details(self, address="Ward 5, Bijaypur, Dharan", phone_answer="yes"):
+        self.send("checkout")
+        self.send("Sita Rai")
+        self.send(phone_answer)
+        return self.send(address)
+
+    def test_add_multiple_products_in_one_message(self):
+        answer = self.add_sample_cart()
+        cart = Cart.load(self.db, self.phone)
+        self.assertIn("Chicken Momo", cart.items)
+        self.assertEqual(cart.items, {"Chicken Momo": 2, "Cold Drinks": 1})
+        self.assertIn("NPR 420", answer)
+
+    def test_ask_what_is_in_cart(self):
+        self.add_sample_cart()
+        answer = self.send("Mero order ma k k bhayo?")
+        self.assertIn("2x Chicken Momo", answer)
+        self.assertIn("1x Cold Drinks", answer)
+
+    def test_ask_for_total(self):
+        self.add_sample_cart()
+        answer = self.send("total kati bho?")
+        self.assertIn("NPR 420", answer)
+
+    def test_add_another_item(self):
+        self.send("2 chicken momo")
+        self.send("arko euta add gara")
+        self.assertEqual(Cart.load(self.db, self.phone).items["Chicken Momo"], 3)
+
+    def test_change_item_quantity_using_generic_momo_name(self):
+        self.send("2 chicken momo")
+        self.send("momo 3 plate banaideu")
+        self.assertEqual(Cart.load(self.db, self.phone).items["Chicken Momo"], 3)
+
+    def test_remove_item_without_clearing_other_items(self):
+        self.add_sample_cart()
+        answer = self.send("tyo coke hataideu")
+        cart = Cart.load(self.db, self.phone)
+        self.assertNotIn("Cold Drinks", cart.items)
+        self.assertEqual(cart.items["Chicken Momo"], 2)
+        self.assertIn("Chicken Momo", answer)
+
+    def test_multiple_messages_do_not_reset_draft_before_confirmation(self):
+        self.add_sample_cart()
+        self.send("mero order ma k k cha?")
+        self.send("total kati bho?")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2, "Cold Drinks": 1})
+        self.assertEqual(cart.state, "adding_items")
+        self.assertEqual(self.db.list_orders(), [])
+
+    def test_collect_customer_name_and_alternative_contact(self):
+        self.send("2 chicken momo")
+        self.send("checkout")
+        self.send("Sita Rai")
+        answer = self.send("9812345678")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.customer_name, "Sita Rai")
+        self.assertEqual(cart.customer_phone, "9779812345678")
+        self.assertTrue(cart.contact_confirmed)
+        self.assertIn("address", answer.lower())
+
+    def test_accept_dharan_delivery_address(self):
+        self.send("2 chicken momo")
+        answer = self.complete_details()
+        cart = Cart.load(self.db, self.phone)
+        self.assertTrue(cart.address_validated)
+        self.assertIn("Dharan", cart.address)
+        self.assertEqual(cart.state, "awaiting_customer_confirmation")
+        self.assertIn("confirm", answer.lower())
+
+    def test_reject_outside_dharan_address(self):
+        self.send("2 chicken momo")
+        self.send("checkout")
+        self.send("Sita Rai")
+        self.send("yes")
+        answer = self.send("Ward 4, Itahari")
+        cart = Cart.load(self.db, self.phone)
+        self.assertIn("Dharan ma matra delivery", answer)
+        self.assertFalse(cart.address_validated)
+        self.assertEqual(cart.state, "collecting_customer_details")
+
+    def test_ask_city_for_ambiguous_address(self):
+        self.send("2 chicken momo")
+        self.send("checkout")
+        self.send("Sita Rai")
+        self.send("yes")
+        answer = self.send("Ward 5, Bijaypur")
+        self.assertIn("kun city", answer.lower())
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.pending_question, "city")
+        answer = self.send("Dharan")
+        self.assertTrue(Cart.load(self.db, self.phone).address_validated)
+        self.assertIn("confirm", answer.lower())
+
+    def test_customer_can_cancel_draft(self):
+        self.add_sample_cart()
+        answer = self.send("order cancel gara")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {})
+        self.assertEqual(cart.state, "cancelled")
+        self.assertIn("cancel", answer.lower())
+
+    def test_explicit_confirmation_creates_dashboard_order_snapshot(self):
+        self.send("2 chicken momo")
+        self.complete_details()
+        self.assertEqual(self.db.list_orders(), [])
+        answer = self.send("confirm")
+        orders = self.db.list_orders()
+        self.assertEqual(len(orders), 1)
+        order = self.db.get_order(orders[0]["order_id"])
+        self.assertEqual(order["status"], "pending")
+        self.assertEqual(order["items"][0]["name"], "Chicken Momo")
+        self.assertEqual(order["items"][0]["quantity"], 2)
+        self.assertEqual(order["total"], 360)
+        self.assertIn(order["order_id"], answer)
+
+    def test_cart_survives_database_reopen(self):
+        self.add_sample_cart()
+        restarted_db = Database(self.db_path)
+        cart = Cart.load(restarted_db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2, "Cold Drinks": 1})
+        self.assertEqual(cart.total(database=restarted_db), 420)
+
+    def test_duplicate_webhook_event_does_not_add_twice(self):
+        event_id = "waha-message-unique-123"
+        if self.db.claim_webhook(event_id):
+            self.send("2 chicken momo")
+        if self.db.claim_webhook(event_id):
+            self.send("2 chicken momo")
+        self.assertEqual(Cart.load(self.db, self.phone).items["Chicken Momo"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
