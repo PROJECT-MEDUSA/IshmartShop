@@ -152,15 +152,15 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.send("delivery")
         answer = self.send("Ward 4, Itahari")
         cart = Cart.load(self.db, self.phone)
-        self.assertIn("Dharan ma matra delivery", answer)
+        self.assertIn("Maaf garnuhola hajur, ahile hami Dharan bhitra matra delivery garna sakchhau.", answer)
         self.assertFalse(cart.address_validated)
         self.assertEqual(cart.state, "collecting_customer_details")
         script_answer = self.send("इटहरी, वडा ४")
-        self.assertIn("Dharan ma matra delivery", script_answer)
+        self.assertIn("Maaf garnuhola hajur, ahile hami Dharan bhitra matra delivery garna sakchhau.", script_answer)
         conflict_answer = self.send("Dharan ra Itahari")
-        self.assertIn("Dharan ma matra delivery", conflict_answer)
+        self.assertIn("Maaf garnuhola hajur, ahile hami Dharan bhitra matra delivery garna sakchhau.", conflict_answer)
 
-    def test_delivery_areas_are_business_configurable(self):
+    def test_delivery_remains_limited_to_dharan_when_settings_are_broadened(self):
         self.db.set_business_setting("service_areas", ["Dharan", "Itahari"])
         self.send("2 chicken momo")
         self.send("checkout")
@@ -169,8 +169,8 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.send("delivery")
         answer = self.send("Ward 4, Itahari")
         cart = Cart.load(self.db, self.phone)
-        self.assertTrue(cart.address_validated)
-        self.assertIn("confirm", answer.lower())
+        self.assertFalse(cart.address_validated)
+        self.assertIn("Dharan bhitra matra delivery", answer)
 
     def test_ask_city_for_ambiguous_address(self):
         self.send("2 chicken momo")
@@ -200,11 +200,13 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.send("Sita Rai")
         self.send("yes")
         answer = self.send("pickup")
+        self.assertIn("location", answer.lower())
+        answer = self.send("Ward 5, Bijaypur, Dharan")
         cart = Cart.load(self.db, self.phone)
         self.assertEqual(cart.delivery, "Pickup")
         self.assertEqual(cart.state, "awaiting_customer_confirmation")
         self.assertIn("confirm", answer.lower())
-        self.assertEqual(cart.address, "")
+        self.assertEqual(cart.address, "Ward 5, Bijaypur, Dharan")
 
     def test_explicit_confirmation_creates_dashboard_order_snapshot(self):
         self.send("2 chicken momo")
