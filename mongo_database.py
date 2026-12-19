@@ -1,3 +1,5 @@
+"""Optional SQLite-to-MongoDB migration adapter; the primary runtime uses database.py and SQLite."""
+
 import json
 import os
 import re

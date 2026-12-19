@@ -1,3 +1,5 @@
+"""Optional MongoDB migration support; the primary application database is SQLite."""
+
 import os
 from typing import Optional
 

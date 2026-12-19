@@ -1140,6 +1140,9 @@ def apply_conversation_plan(cart, plan, database=None):
         cart.state = "adding_items"
         return f"{missing[0]['name']} kati plate chahinchha hajur?", None
 
+    # Stage mutations so an execution-time failure cannot persist a partial plan.
+    live_cart = cart
+    cart = Cart.from_dict(deepcopy(cart.to_dict()))
     cart._snapshot()
     plan_snapshot = deepcopy(cart.last_change_snapshot)
     for action, operation, product, quantity in validated:
@@ -1190,6 +1193,8 @@ def apply_conversation_plan(cart, plan, database=None):
 
     if validated:
         cart.last_change_snapshot = plan_snapshot
+        live_cart.__dict__.clear()
+        live_cart.__dict__.update(cart.__dict__)
     if validated:
         return "Huss hajur, cart update bhayo:\n" + cart.summary(products, repository), None
     clarification = str(plan.get("clarification", "")).strip()

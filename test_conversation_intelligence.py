@@ -97,6 +97,24 @@ def test_unknown_or_ambiguous_plan_is_atomic_and_does_not_invent_products(reposi
     assert "menu item" in answer.lower() or "momo" in answer.lower()
 
 
+def test_execution_error_does_not_partially_apply_a_validated_plan(repository, monkeypatch):
+    cart = Cart()
+    cart.items = {"Buff Momo": 1}
+    original_state = cart.to_dict()
+
+    def fail_customizations(**_kwargs):
+        raise RuntimeError("temporary repository failure")
+
+    monkeypatch.setattr(repository, "list_customizations", fail_customizations)
+    with pytest.raises(RuntimeError, match="temporary repository failure"):
+        plan(repository, cart, "add", [
+            operation("add", "Chicken Momo", 2),
+            operation("customize", "Chicken Momo", note="Extra sauce"),
+        ])
+
+    assert cart.to_dict() == original_state
+
+
 def test_availability_and_unavailable_item_answers_use_database(repository):
     chicken = next(product for product in repository.list_products() if product["name"] == "Chicken Momo")
     cart = Cart()
@@ -150,6 +168,23 @@ def test_app_persists_bounded_user_and_assistant_context(repository, monkeypatch
         {"role": "user", "text": "hmm, something warm tonight"},
         {"role": "assistant", "text": "Huncha hajur."},
     ]
+
+
+def test_ask_ai_sends_a_live_menu_prompt_when_configured(repository, monkeypatch):
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            assert "Live available menu:" in contents
+            assert "Chicken Momo" in contents
+            return Mock(text='{"intent":"reply","operations":[],"reply":"Namaste","clarification":""}')
+
+    class FakeClient:
+        models = FakeModels()
+
+    monkeypatch.setattr(app_module, "db", repository)
+    monkeypatch.setattr(app_module, "client", FakeClient())
+    result = app_module.ask_ai("Namaste", Cart())
+
+    assert result["reply"] == "Namaste"
 
 
 def test_conversation_history_is_bounded_to_six_recent_turn_pairs():

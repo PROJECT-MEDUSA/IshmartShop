@@ -1,3 +1,5 @@
+"""Legacy JSON ordering prototype; production ordering lives in app.py and commerce.py."""
+
 import json
 import re
 import uuid

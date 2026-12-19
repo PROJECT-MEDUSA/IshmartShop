@@ -1,3 +1,5 @@
+"""Legacy, incomplete webhook prototype. Run app.py for the active FastAPI application."""
+
 from fastapi import FastAPI, Request, Query
 from fastapi.responses import PlainTextResponse
 from dotenv import load_dotenv
