@@ -9,7 +9,12 @@ from pathlib import Path
 from database_migrations import migrate_customizations
 
 ROOT = Path(__file__).resolve().parent
-DB_PATH = Path(os.getenv("SHOP_DB_PATH", ROOT / "data" / "ishmartshop.sqlite3"))
+if os.getenv("SHOP_DB_PATH"):
+    DB_PATH = Path(os.environ["SHOP_DB_PATH"])
+elif os.getenv("RENDER", "").lower() == "true":
+    DB_PATH = Path(os.getenv("RENDER_DISK_PATH", "/var/data")) / "ishmartshop.sqlite3"
+else:
+    DB_PATH = ROOT / "data" / "ishmartshop.sqlite3"
 LEGACY_ORDERS = ROOT / "data" / "orders.json"
 MENU_FILE = ROOT / "test_menu.json"
 
@@ -721,11 +726,5 @@ class Database:
             return cursor.rowcount > 0
 
 
-# Shared app repository. MongoDB is used whenever MONGODB_URI is configured.
-# SQLite remains the local/default store and the Mongo import source.
-if os.getenv("MONGODB_URI", "").strip():
-    from mongo_database import MongoDatabase
-
-    db = MongoDatabase(DB_PATH)
-else:
-    db = Database()
+# Shared app repository. SQLite remains the active backend.
+db = Database(DB_PATH)

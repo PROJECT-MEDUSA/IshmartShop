@@ -126,6 +126,17 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(detail["orders"][0]["order_id"], order["order_id"])
         self.assertEqual(self.client.get("/admin").status_code, 200)
 
+    def test_admin_document_wraps_stylesheet_and_script_once(self):
+        response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 200)
+        html = response.text
+        self.assertEqual(html.count("<style>"), 1)
+        self.assertEqual(html.count("</style>"), 1)
+        self.assertEqual(html.count("<script>"), 1)
+        self.assertEqual(html.count("</script>"), 1)
+        self.assertLess(html.index("<style>"), html.index(".field {"))
+        self.assertLess(html.index("</style>"), html.index("<body>"))
+
     def test_delivery_service_areas_are_persisted_and_used(self):
         self.assertEqual(self.client.get("/api/business-settings").status_code, 401)
         self.client.post("/api/admin/login", json={"password": "test-password-123"})
