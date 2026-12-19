@@ -19,7 +19,8 @@ admin_auth = importlib.reload(admin_auth)
 from fastapi.testclient import TestClient
 import app as app_module
 from commerce import Cart, current_products, process_customer_message
-from database import db
+import database as database_module
+from database import Database, db
 
 
 class DashboardIntegrationTests(unittest.TestCase):
@@ -33,10 +34,11 @@ class DashboardIntegrationTests(unittest.TestCase):
             connection.execute("DELETE FROM order_items")
             connection.execute("DELETE FROM orders")
             connection.execute("DELETE FROM customers")
+            connection.execute("DELETE FROM customer_carts")
+            connection.execute("DELETE FROM processed_webhook_events")
             connection.execute("DELETE FROM products")
             connection.execute("DELETE FROM categories")
             db._seed_test_menu(connection)
-        app_module.carts.clear()
         self.client.cookies.clear()
 
     def test_authentication_and_product_crud_updates_bot_menu(self):
@@ -96,6 +98,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.client.post("/api/admin/login", json={"password": "test-password-123"})
         cart = Cart()
         process_customer_message(cart, "buff momo")
+        cart.delivery = "Pickup"
         order = db.create_order(cart, "9800000001@c.us", "Second Customer")
         customers = self.client.get("/api/customers").json()
         self.assertEqual(customers[0]["total_orders"], 1)
@@ -104,17 +107,27 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(detail["orders"][0]["order_id"], order["order_id"])
         self.assertEqual(self.client.get("/admin").status_code, 200)
 
+    def test_delivery_service_areas_are_admin_configurable(self):
+        self.assertEqual(self.client.get("/api/business-settings").status_code, 401)
+        self.client.post("/api/admin/login", json={"password": "test-password-123"})
+        updated = self.client.put("/api/business-settings", json={"service_areas": ["Dharan", "Itahari"]})
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json()["service_areas"], ["Dharan", "Itahari"])
+        self.assertEqual(self.client.get("/api/business-settings").json()["service_areas"], ["Dharan", "Itahari"])
+        invalid = self.client.put("/api/business-settings", json={"service_areas": []})
+        self.assertEqual(invalid.status_code, 400)
+
     def test_confirmed_order_sends_mocked_owner_notification(self):
         app_module.SHOP_OWNER_PHONE = "9705974665"
-        app_module.carts.clear()
         customer = "9800000002@c.us"
         with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)) as send_mock:
             import asyncio
             asyncio.run(app_module.handle(customer, "chicken momo 2 plate", "Test Person"))
-            asyncio.run(app_module.handle(customer, "summary", "Test Person"))
+            asyncio.run(app_module.handle(customer, "pickup", "Test Person"))
+            asyncio.run(app_module.handle(customer, "checkout", "Test Person"))
+            asyncio.run(app_module.handle(customer, "yes", "Test Person"))
             asyncio.run(app_module.handle(customer, "confirm", "Test Person"))
-        self.assertEqual(send_mock.await_count, 4)
-        owner_call = send_mock.await_args_list[2]
+        owner_call = next(call for call in send_mock.await_args_list if call.args[0] == "9779705974665@c.us")
         self.assertEqual(owner_call.args[0], "9779705974665@c.us")
         self.assertIn("NEW ORDER", owner_call.args[1])
         self.assertIn("Test Person", owner_call.args[1])
@@ -126,7 +139,24 @@ class DashboardIntegrationTests(unittest.TestCase):
         with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)):
             self.assertEqual(self.client.post("/waha", json=payload).status_code, 200)
             self.assertEqual(self.client.post("/webhook/waha", json=payload).status_code, 200)
-        self.assertEqual(app_module.carts["9800000003@c.us"].items["Buff Momo"], 1)
+        self.assertEqual(Cart.load(db, "9800000003@c.us").items["Buff Momo"], 1)
+
+    def test_legacy_json_orders_migrate_once_with_price_snapshot(self):
+        original_path = database_module.LEGACY_ORDERS
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                legacy_path = Path(directory) / "orders.json"
+                legacy_path.write_text('{"old-1":{"order_id":"ISH-OLD1","customer_chat_id":"9800000004@c.us","customer_name":"Legacy Customer","status":"confirmed","total":360,"delivery":"Pickup","items":[{"name":"Chicken Momo","quantity":2,"unit_price":180,"line_total":360}]}}', encoding="utf-8")
+                database_module.LEGACY_ORDERS = legacy_path
+                migrated = Database(Path(directory) / "migrated.sqlite3")
+                order = migrated.get_order("ISH-OLD1")
+                self.assertEqual(order["status"], "pending")
+                self.assertEqual(order["items"][0]["unit_price"], 180)
+                with migrated.connection() as connection:
+                    migrated._migrate_legacy_orders(connection)
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM order_items").fetchone()[0], 1)
+        finally:
+            database_module.LEGACY_ORDERS = original_path
 
 
 if __name__ == "__main__":

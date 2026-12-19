@@ -15,6 +15,13 @@ KNOWN_OUTSIDE_AREAS = (
     "Itahari", "Biratnagar", "Inaruwa", "Kathmandu", "Birtamod", "Damak",
     "Urlabari", "Tarahara", "Kakarbhitta", "Lahan", "Rajbiraj", "Ilam", "Bhedetar",
 )
+LOCATION_SCRIPT_ALIASES = {
+    "dharan": ("धरान",), "itahari": ("इटहरी",), "biratnagar": ("विराटनगर",),
+    "inaruwa": ("इनरुवा",), "kathmandu": ("काठमाडौं", "काठमाडौँ"),
+    "birtamod": ("बिर्तामोड",), "damak": ("दमक",), "urlabari": ("उर्लाबारी",),
+    "tarahara": ("तरहरा",), "kakarbhitta": ("काकडभिट्टा",), "lahan": ("लहान",),
+    "rajbiraj": ("राजविराज",), "ilam": ("इलाम",), "bhedetar": ("भेडेटार",),
+}
 NUMBER_WORDS = {
     "euta": 1, "uta": 1, "ek": 1, "one": 1, "a": 1, "an": 1,
     "dui": 2, "duiota": 2, "two": 2, "tin": 3, "teen": 3, "three": 3,
@@ -25,7 +32,7 @@ NUMBER_WORDS = {
 POSITIVE_PATTERN = re.compile(r"\b(yes|yeah|yep|ho|haan|hajur|thik cha|pakkai|confirm)\b|हुन्छ|हो", re.I)
 CANCEL_PATTERN = re.compile(r"\b(cancel|radd|band gara|order cancel)\b|रद्द", re.I)
 CHECKOUT_PATTERN = re.compile(r"\b(check ?out|place order|order gara|confirm order|order confirm|finalize)\b|अर्डर गर", re.I)
-QUESTION_PATTERN = re.compile(r"\b(available|cha ki|cha\?|paucha|pauxa|price kati|kasto cha)\b|\?$", re.I)
+QUESTION_PATTERN = re.compile(r"\b(available|cha|cha ki|paucha|pauxa|price kati|kasto cha)\b|\?$", re.I)
 
 
 def current_products(database=None):
@@ -42,7 +49,8 @@ def customer_identity(chat_id):
 class Cart:
     def __init__(self):
         self.items = {}
-        self.delivery = "Delivery"
+        self.delivery = "Not specified"
+        self.fulfillment_confirmed = False
         self.address = ""
         self.address_candidate = ""
         self.address_validated = False
@@ -52,6 +60,7 @@ class Cart:
         self.contact_confirmed = False
         self.state = "browsing"
         self.pending_question = ""
+        self.pending_quantity = 0
         self.awaiting_confirmation = False
         self.last_item = ""
 
@@ -71,6 +80,7 @@ class Cart:
         return {
             "items": self.items,
             "delivery": self.delivery,
+            "fulfillment_confirmed": self.fulfillment_confirmed,
             "address": self.address,
             "address_candidate": self.address_candidate,
             "address_validated": self.address_validated,
@@ -80,6 +90,7 @@ class Cart:
             "contact_confirmed": self.contact_confirmed,
             "state": self.state,
             "pending_question": self.pending_question,
+            "pending_quantity": self.pending_quantity,
             "awaiting_confirmation": self.awaiting_confirmation,
             "last_item": self.last_item,
         }
@@ -118,7 +129,8 @@ class Cart:
 
     def clear(self, state="cancelled"):
         self.items.clear()
-        self.delivery = "Delivery"
+        self.delivery = "Not specified"
+        self.fulfillment_confirmed = False
         self.address = ""
         self.address_candidate = ""
         self.address_validated = False
@@ -238,17 +250,20 @@ def _service_area_status(address, repository):
     areas = repository.get_business_setting("service_areas", ["Dharan"])
     areas = [str(area).strip() for area in areas if str(area).strip()]
     folded = address.casefold()
-    if any(re.search(rf"(?<!\w){re.escape(area.casefold())}(?!\w)", folded) for area in areas):
-        return "inside"
-    if any(re.search(rf"(?<!\w){re.escape(area.casefold())}(?!\w)", folded) for area in KNOWN_OUTSIDE_AREAS):
+    def contains_location(area):
+        names = [area, *LOCATION_SCRIPT_ALIASES.get(area.casefold(), ())]
+        return any(re.search(rf"(?<!\w){re.escape(name.casefold())}(?!\w)", folded) for name in names)
+
+    configured = {area.casefold() for area in areas}
+    if any(contains_location(area) for area in KNOWN_OUTSIDE_AREAS if area.casefold() not in configured):
         return "outside"
+    if any(contains_location(area) for area in areas):
+        return "inside"
     explicit = re.search(r"(?:city|municipality|nagarpalika|municipality ho|city ho)\s*[:=-]?\s*([\w\u0900-\u097f -]+)", address, re.I)
     if explicit:
         location = explicit.group(1).strip().split(",", 1)[0].split(" ward", 1)[0].strip()
         if location:
             return "inside" if any(area.casefold() == location.casefold() for area in areas) else "outside"
-    if re.search(r"धरान", address):
-        return "inside" if any(area.casefold() in {"dharan", "धरान"} for area in areas) else "outside"
     return "ambiguous"
 
 
@@ -271,6 +286,9 @@ def _next_checkout_question(cart, repository):
     if not cart.contact_confirmed:
         cart.pending_question = "contact"
         return f"WhatsApp ko {cart.customer_phone} number nai use garum? Confirm garnuhos, wa arko number pathaunuhos."
+    if not cart.fulfillment_confirmed:
+        cart.pending_question = "fulfillment"
+        return "Delivery ki pickup garnuhunchha?"
     if cart.delivery == "Delivery" and not cart.address_validated:
         cart.pending_question = "address"
         return "Delivery address ra Dharan ko kun area ho pathaunu na."
@@ -322,6 +340,20 @@ def _handle_pending_answer(cart, text, repository):
             cart.contact_confirmed = True
         cart.pending_question = ""
         return _next_checkout_question(cart, repository)
+    if pending == "fulfillment":
+        if _matches(r"\b(pickup|takeaway|take away)\b", answer):
+            cart.delivery = "Pickup"
+            cart.fulfillment_confirmed = True
+            cart.address = ""
+            cart.address_candidate = ""
+            cart.address_validated = False
+        elif _matches(r"\b(delivery|deliver|ghar samma)\b", answer):
+            cart.delivery = "Delivery"
+            cart.fulfillment_confirmed = True
+        else:
+            return "Delivery ki pickup? Euta choose garnuhos."
+        cart.pending_question = ""
+        return _next_checkout_question(cart, repository)
     if pending == "city":
         return _save_address(cart, answer, repository, city_reply=True)
     if pending == "address":
@@ -351,11 +383,6 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             cart.pending_question = ""
             return "Thek cha, ke change garne?", None
 
-    if cart.state == "collecting_customer_details" and cart.pending_question:
-        detail_answer = _handle_pending_answer(cart, stripped, repository)
-        if detail_answer:
-            return detail_answer, None
-
     if _matches(r"\b(total|kati bhayo|kati bho|kati cha|bill|jamma)\b|जम्मा|कति", normalized):
         return (f"Tapai ko current total NPR {cart.total(items)} ho." if cart.items else "Your cart is empty."), None
 
@@ -365,8 +392,40 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
     if _matches(r"\b(menu|available|paucha|pauxa|menu dekha)\b", normalized):
         return menu_text(repository), None
 
+    if cart.state == "collecting_customer_details" and cart.pending_question:
+        detail_answer = _handle_pending_answer(cart, stripped, repository)
+        if detail_answer:
+            return detail_answer, None
+
+    if cart.pending_question in {"momo_variant", "chowmein_variant"}:
+        family = "momo" if cart.pending_question == "momo_variant" else "chowmein"
+        variant = re.search(r"\b(buff|chicken|veg|vegetable)\b", normalized)
+        product = next((item for item in items if family in item["name"].casefold() and variant and
+                        (variant.group(1) in item["name"].casefold() or
+                         variant.group(1) == "vegetable" and "veg" in item["name"].casefold())), None)
+        if product:
+            cart.pending_question = ""
+            if cart.pending_quantity:
+                quantity = cart.pending_quantity
+                cart.pending_quantity = 0
+                cart.add(product, quantity)
+                return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items)}", None
+            cart.last_item = product["name"]
+            cart.pending_question = "momo_quantity"
+            return f"Huss, {product['name']}. Kati plate?", None
+    if cart.pending_question == "momo_quantity":
+        quantity = extract_quantity(normalized)
+        if not _quantity_tokens(normalized) or not 1 <= quantity <= 99:
+            return "Kati plate chahinchha? 1 dekhi 99 samma quantity pathaunu na.", None
+        product = next((item for item in items if item["name"] == cart.last_item), None)
+        cart.pending_question = ""
+        if product:
+            cart.add(product, quantity)
+            return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items)}", None
+
     if _matches(r"\b(pickup|takeaway|take away)\b", normalized):
         cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
         cart.address = ""
         cart.address_candidate = ""
         cart.address_validated = False
@@ -375,6 +434,7 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         return "Pickup set gare. Aru kehi add garne ki order checkout garne?", None
     if _matches(r"\b(delivery|deliver|ghar samma|lyau)\b", normalized):
         cart.delivery = "Delivery"
+        cart.fulfillment_confirmed = True
         if cart.state == "collecting_customer_details":
             return _next_checkout_question(cart, repository), None
         return "Delivery set gare. Dharan ko delivery address checkout bela magchhu.", None
@@ -401,17 +461,46 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
                 return _next_checkout_question(cart, repository), None
 
     mentions = _product_mentions(stripped, items)
-    if not mentions and re.search(r"(?<!\w)momo(?:s)?(?!\w)", normalized):
-        momo_items = [item for item in items if "momo" in item["name"].casefold()]
-        in_cart = [item for item in momo_items if item["name"] in cart.items]
+    generic_family = None
+    generic_match = None
+    for family, pattern in (("momo", r"(?<!\w)momo(?:s)?(?!\w)"), ("chowmein", r"(?<!\w)chow\s*mein|chowmin(?!\w)")):
+        match = re.search(pattern, normalized)
+        if match and not any(match.start() >= start and match.end() <= end for start, end, _ in mentions):
+            generic_family, generic_match = family, match
+            break
+    if generic_family:
+        family_items = [item for item in items if generic_family in item["name"].casefold()]
+        in_cart = [item for item in family_items if item["name"] in cart.items]
         if len(in_cart) == 1:
-            match = re.search(r"(?<!\w)momo(?:s)?(?!\w)", normalized)
-            mentions = [(match.start(), match.end(), in_cart[0])]
-        elif momo_items:
-            choices = ", ".join(item["name"] for item in momo_items)
-            return f"Kun momo chahiyeko ho: {choices}?", None
+            mentions.append((generic_match.start(), generic_match.end(), in_cart[0]))
+            mentions.sort(key=lambda hit: hit[0])
+        elif family_items:
+            quantity_region_start = max((end for _start, end, _item in mentions if end <= generic_match.start()), default=0)
+            quantity = extract_quantity(normalized[quantity_region_start:generic_match.start()])
+            if not _quantity_tokens(normalized[quantity_region_start:generic_match.start()]):
+                next_start = min((start for start, _end, _item in mentions if start > generic_match.end()), default=len(normalized))
+                quantity = extract_quantity(normalized[generic_match.end():next_start]) if _quantity_tokens(normalized[generic_match.end():next_start]) else 0
+            if mentions and not QUESTION_PATTERN.search(stripped):
+                known_quantities = _quantities_for_mentions(stripped, mentions)
+                if all(1 <= value <= 99 for value in known_quantities):
+                    for (_start, _end, product), value in zip(mentions, known_quantities):
+                        if _matches(r"\b(remove|delete|minus|hata|hataideu|nikal)\b|हटाउ", normalized):
+                            cart.remove(product)
+                        elif _matches(r"\b(set|change|quantity|qty|parivartan|banaideu|make it|to)\b", normalized) and product["name"] in cart.items:
+                            cart.set_quantity(product, value)
+                        else:
+                            cart.add(product, value)
+            cart.pending_question = f"{generic_family}_variant"
+            cart.pending_quantity = quantity if 1 <= quantity <= 99 else 0
+            choices = ", ".join(item["name"] for item in family_items)
+            prefix = f"Cart update bhayo:\n{cart.summary(items)}\n" if mentions else ""
+            return f"{prefix}Kun {generic_family} chahiyeko ho: {choices}?", None
     if mentions and QUESTION_PATTERN.search(stripped):
-        product = mentions[0][2]
+        unique_products = list({hit[2]["name"]: hit[2] for hit in mentions}.values())
+        available = "\n".join(f"{product['name']}: NPR {product['price']}" for product in unique_products)
+        if len(unique_products) > 1:
+            return f"Yi items available chan:\n{available}\nKun chahiyeko ho?", None
+        product = unique_products[0]
         return f"Ho, {product['name']} available cha. NPR {product['price']} ho. Order garnu huncha?", None
 
     if mentions:

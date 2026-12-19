@@ -61,7 +61,31 @@ def config_ready() -> bool:
 
 if __name__ == "__main__":
     import getpass
+    from pathlib import Path
+
     password = getpass.getpass("Set dashboard admin password: ")
     if len(password) < 12:
         raise SystemExit("Use at least 12 characters.")
-    print(hash_password(password))
+
+    env_path = Path(__file__).resolve().parent / ".env"
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    settings = {
+        "ADMIN_PASSWORD_HASH": hash_password(password),
+        "ADMIN_SESSION_SECRET": secrets.token_urlsafe(48),
+    }
+    updated = set()
+    output = []
+    for line in lines:
+        key = line.partition("=")[0]
+        if key in settings:
+            output.append(f"{key}={settings[key]}")
+            updated.add(key)
+        else:
+            output.append(line)
+    output.extend(f"{key}={value}" for key, value in settings.items() if key not in updated)
+    env_path.write_text("\n".join(output) + "\n", encoding="utf-8")
+    try:
+        env_path.chmod(0o600)
+    except OSError:
+        pass
+    print("Admin password hash and session secret saved to .env. Restart IshmartShop to apply.")

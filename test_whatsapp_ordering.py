@@ -38,6 +38,7 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.send("checkout")
         self.send("Sita Rai")
         self.send(phone_answer)
+        self.send("delivery")
         return self.send(address)
 
     def test_add_multiple_products_in_one_message(self):
@@ -46,6 +47,16 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.assertIn("Chicken Momo", cart.items)
         self.assertEqual(cart.items, {"Chicken Momo": 2, "Cold Drinks": 1})
         self.assertIn("NPR 420", answer)
+
+    def test_multi_product_message_clarifies_ambiguous_chowmein(self):
+        answer = self.send("2 chicken momo ra 1 chowmein")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2})
+        self.assertEqual(cart.pending_question, "chowmein_variant")
+        self.assertIn("Chicken Chowmein", answer)
+        self.send("Buff")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2, "Buff Chowmein": 1})
 
     def test_ask_what_is_in_cart(self):
         self.add_sample_cart()
@@ -58,6 +69,11 @@ class WhatsAppOrderingTests(unittest.TestCase):
         answer = self.send("total kati bho?")
         self.assertIn("NPR 420", answer)
 
+    def test_product_availability_question_does_not_add_to_cart(self):
+        answer = self.send("chicken momo cha?")
+        self.assertIn("available", answer.lower())
+        self.assertEqual(Cart.load(self.db, self.phone).items, {})
+
     def test_add_another_item(self):
         self.send("2 chicken momo")
         self.send("arko euta add gara")
@@ -67,6 +83,13 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.send("2 chicken momo")
         self.send("momo 3 plate banaideu")
         self.assertEqual(Cart.load(self.db, self.phone).items["Chicken Momo"], 3)
+
+    def test_remember_variant_and_quantity_follow_up_answers(self):
+        answer = self.send("momo 2 plate banaideu")
+        self.assertIn("Kun momo", answer)
+        answer = self.send("Chicken")
+        self.assertIn("2x Chicken Momo", answer)
+        self.assertEqual(Cart.load(self.db, self.phone).items["Chicken Momo"], 2)
 
     def test_remove_item_without_clearing_other_items(self):
         self.add_sample_cart()
@@ -85,6 +108,20 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.assertEqual(cart.state, "adding_items")
         self.assertEqual(self.db.list_orders(), [])
 
+    def test_cart_questions_during_checkout_preserve_pending_address(self):
+        self.send("2 chicken momo")
+        self.send("checkout")
+        self.send("Sita Rai")
+        self.send("yes")
+        self.send("delivery")
+        total_answer = self.send("total kati bho?")
+        cart_answer = self.send("mero order ma k k cha?")
+        cart = Cart.load(self.db, self.phone)
+        self.assertIn("NPR 360", total_answer)
+        self.assertIn("2x Chicken Momo", cart_answer)
+        self.assertEqual(cart.pending_question, "address")
+        self.assertEqual(cart.address, "")
+
     def test_collect_customer_name_and_alternative_contact(self):
         self.send("2 chicken momo")
         self.send("checkout")
@@ -94,6 +131,8 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.assertEqual(cart.customer_name, "Sita Rai")
         self.assertEqual(cart.customer_phone, "9779812345678")
         self.assertTrue(cart.contact_confirmed)
+        self.assertIn("delivery ki pickup", answer.lower())
+        answer = self.send("delivery")
         self.assertIn("address", answer.lower())
 
     def test_accept_dharan_delivery_address(self):
@@ -110,17 +149,35 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.send("checkout")
         self.send("Sita Rai")
         self.send("yes")
+        self.send("delivery")
         answer = self.send("Ward 4, Itahari")
         cart = Cart.load(self.db, self.phone)
         self.assertIn("Dharan ma matra delivery", answer)
         self.assertFalse(cart.address_validated)
         self.assertEqual(cart.state, "collecting_customer_details")
+        script_answer = self.send("इटहरी, वडा ४")
+        self.assertIn("Dharan ma matra delivery", script_answer)
+        conflict_answer = self.send("Dharan ra Itahari")
+        self.assertIn("Dharan ma matra delivery", conflict_answer)
+
+    def test_delivery_areas_are_business_configurable(self):
+        self.db.set_business_setting("service_areas", ["Dharan", "Itahari"])
+        self.send("2 chicken momo")
+        self.send("checkout")
+        self.send("Sita Rai")
+        self.send("yes")
+        self.send("delivery")
+        answer = self.send("Ward 4, Itahari")
+        cart = Cart.load(self.db, self.phone)
+        self.assertTrue(cart.address_validated)
+        self.assertIn("confirm", answer.lower())
 
     def test_ask_city_for_ambiguous_address(self):
         self.send("2 chicken momo")
         self.send("checkout")
         self.send("Sita Rai")
         self.send("yes")
+        self.send("delivery")
         answer = self.send("Ward 5, Bijaypur")
         self.assertIn("kun city", answer.lower())
         cart = Cart.load(self.db, self.phone)
@@ -136,6 +193,18 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.assertEqual(cart.items, {})
         self.assertEqual(cart.state, "cancelled")
         self.assertIn("cancel", answer.lower())
+
+    def test_pickup_is_understood_as_checkout_context(self):
+        self.send("2 chicken momo")
+        self.send("checkout")
+        self.send("Sita Rai")
+        self.send("yes")
+        answer = self.send("pickup")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.delivery, "Pickup")
+        self.assertEqual(cart.state, "awaiting_customer_confirmation")
+        self.assertIn("confirm", answer.lower())
+        self.assertEqual(cart.address, "")
 
     def test_explicit_confirmation_creates_dashboard_order_snapshot(self):
         self.send("2 chicken momo")

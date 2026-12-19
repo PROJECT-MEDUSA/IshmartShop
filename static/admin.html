@@ -702,7 +702,7 @@
                     display: block;
                 }
                 aside {
-                    position: static;
+                    position: relative;
                     height: auto;
                     padding: 12px 16px 0;
                     border-right: 0;
@@ -711,8 +711,19 @@
                 .brand {
                     padding: 0 2px 11px;
                 }
-                .nav-label,
+                .nav-label {
+                    display: none;
+                }
                 .side-bottom {
+                    display: block;
+                    position: absolute;
+                    top: 14px;
+                    right: 14px;
+                    margin: 0;
+                    padding: 0;
+                    border: 0;
+                }
+                .side-bottom .connection {
                     display: none;
                 }
                 .nav {
@@ -825,6 +836,7 @@
                     <button data-page="orders"><span class="nav-icon">▤</span>Orders</button>
                     <button data-page="products"><span class="nav-icon">◇</span>Products</button>
                     <button data-page="customers"><span class="nav-icon">♧</span>Customers</button>
+                    <button data-page="settings"><span class="nav-icon">⚙</span>Settings</button>
                 </nav>
                 <div class="side-bottom">
                     <div class="connection"><span class="dot"></span>SQLite connected</div>
@@ -961,6 +973,28 @@
                         <div id="customersTable" class="table-wrap"></div>
                     </section>
                 </section>
+
+                <section id="settingsPage" class="page">
+                    <div class="section-title">
+                        <div>
+                            <h2>Business settings</h2>
+                            <p>Manage the locations eligible for delivery.</p>
+                        </div>
+                    </div>
+                    <section class="panel">
+                        <div class="panel-body">
+                            <div class="field">
+                                <label for="serviceAreas">Delivery service areas</label>
+                                <textarea id="serviceAreas" rows="5" placeholder="Dharan"></textarea>
+                            </div>
+                            <div class="subtle" style="font-size: 12px; margin-bottom: 14px">
+                                Enter one city or municipality per line.
+                            </div>
+                            <div id="settingsError" class="error" role="alert"></div>
+                            <button id="saveSettings" class="btn">Save settings</button>
+                        </div>
+                    </section>
+                </section>
             </main>
         </div>
 
@@ -975,6 +1009,7 @@
                 orders: "Orders",
                 products: "Products & menu",
                 customers: "Customers",
+                settings: "Business settings",
             };
             const esc = value =>
                 String(value ?? "").replace(
@@ -1041,8 +1076,31 @@
                     if (name === "orders") await loadOrders();
                     if (name === "products") await loadProducts();
                     if (name === "customers") await loadCustomers();
+                    if (name === "settings") await loadSettings();
                 } catch (error) {
                     toast(error.message);
+                }
+            }
+            async function loadSettings() {
+                const settings = await api("/api/business-settings");
+                $("#serviceAreas").value = (settings.service_areas || []).join("\n");
+                $("#settingsError").textContent = "";
+            }
+            async function saveSettings() {
+                $("#settingsError").textContent = "";
+                const serviceAreas = $("#serviceAreas")
+                    .value.split(/[\n,]/)
+                    .map(area => area.trim())
+                    .filter(Boolean);
+                try {
+                    const settings = await api("/api/business-settings", {
+                        method: "PUT",
+                        body: JSON.stringify({ service_areas: serviceAreas }),
+                    });
+                    $("#serviceAreas").value = settings.service_areas.join("\n");
+                    toast("Business settings saved");
+                } catch (error) {
+                    $("#settingsError").textContent = error.message;
                 }
             }
             async function loadDashboard() {
@@ -1307,6 +1365,7 @@
             $("#orderFrom").addEventListener("change", () => loadOrders());
             $("#orderTo").addEventListener("change", () => loadOrders());
             $("#customerSearch").addEventListener("input", () => loadCustomers());
+            $("#saveSettings").addEventListener("click", saveSettings);
             $("#loginForm").addEventListener("submit", async event => {
                 event.preventDefault();
                 $("#loginError").textContent = "";

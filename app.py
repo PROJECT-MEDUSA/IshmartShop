@@ -45,7 +45,9 @@ from commerce import (
     normalize_nepal_phone,
     process_customer_message,
 )
+from database import db
 
+ADMIN_HTML = Path(__file__).resolve().parent / "static" / "admin.html"
 WAHA_URL = "http://localhost:3000"
 WAHA_KEY = os.environ["WAHA_API_KEY"]
 WAHA_SESSION = os.getenv("WAHA_SESSION", "")
@@ -109,6 +111,8 @@ async def send_text(chat_id: str, text: str):
 
 async def handle(chat_id: str, text: str, customer_name: str = ""):
     cart = Cart.load(db, chat_id)
+    if customer_name and not cart.customer_name:
+        cart.customer_name = customer_name
     answer, action = process_customer_message(cart, text, db, chat_id)
 
     if answer is None and action is None:
@@ -160,6 +164,26 @@ async def admin_dashboard():
 async def admin_session(request: Request):
     return {"authenticated": verify_session_token(request.cookies.get("ishmart_admin")),
             "configured": config_ready()}
+
+
+@app.get("/api/business-settings")
+async def business_settings_api(request: Request):
+    require_admin(request)
+    return {"service_areas": db.get_business_setting("service_areas", ["Dharan"])}
+
+
+@app.put("/api/business-settings")
+async def update_business_settings_api(request: Request):
+    require_admin(request)
+    payload = await request.json()
+    areas = payload.get("service_areas")
+    if not isinstance(areas, list) or not areas or any(not isinstance(area, str) or not area.strip() for area in areas):
+        raise HTTPException(status_code=400, detail="Provide at least one non-empty service area")
+    areas = list(dict.fromkeys(area.strip() for area in areas))
+    if len(areas) > 20 or any(len(area) > 80 for area in areas):
+        raise HTTPException(status_code=400, detail="Service areas must be 1-20 names, each up to 80 characters")
+    db.set_business_setting("service_areas", areas)
+    return {"service_areas": areas}
 
 
 @app.post("/api/admin/login")
