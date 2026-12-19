@@ -1,5 +1,3 @@
-
-
 def ensure_column(connection, table, column, definition):
     columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
     if column not in columns:
@@ -47,6 +45,10 @@ def migrate_customizations(connection, utc_now):
     ensure_column(connection, "orders", "delivered_at", "TEXT")
     ensure_column(connection, "orders", "cancelled_at", "TEXT")
     ensure_column(connection, "orders", "general_note", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "orders", "confirmation_key", "TEXT")
+    ensure_column(connection, "orders", "notification_pending", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(connection, "orders", "notification_attempts", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(connection, "orders", "notification_error", "TEXT NOT NULL DEFAULT ''")
 
     ensure_column(connection, "order_items", "selected_extras_json", "TEXT NOT NULL DEFAULT '[]'")
     ensure_column(connection, "order_items", "removed_ingredients_json", "TEXT NOT NULL DEFAULT '[]'")
@@ -57,10 +59,33 @@ def migrate_customizations(connection, utc_now):
     ensure_column(connection, "order_items", "customization_uncertain", "INTEGER NOT NULL DEFAULT 0")
 
     try:
+        connection.execute("DROP TRIGGER IF EXISTS prevent_duplicate_pending_status")
         connection.execute(
-            "CREATE TRIGGER IF NOT EXISTS prevent_duplicate_pending_status "
+            "CREATE TRIGGER prevent_duplicate_pending_status "
             "BEFORE INSERT ON order_status_history "
-            "WHEN NEW.new_status = OLD.new_status BEGIN SELECT RAISE(ABORT, 'duplicate status'); END"
+            "WHEN EXISTS (SELECT 1 FROM order_status_history h WHERE h.order_id=NEW.order_id AND h.new_status=NEW.new_status) "
+            "BEGIN SELECT RAISE(ABORT, 'duplicate status'); END"
         )
     except Exception:
         pass
+
+    try:
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_confirmation_key ON orders(confirmation_key) WHERE confirmation_key IS NOT NULL")
+    except Exception:
+        pass
+
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS notification_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+            recipient TEXT NOT NULL,
+            message TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'owner',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            delivered INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            next_attempt_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+    """)

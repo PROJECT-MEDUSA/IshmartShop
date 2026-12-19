@@ -6,6 +6,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from database_migrations import migrate_customizations
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.getenv("SHOP_DB_PATH", ROOT / "data" / "ishmartshop.sqlite3"))
@@ -92,7 +93,15 @@ class Database:
                     special_instructions TEXT NOT NULL DEFAULT '',
                     notification_sent INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    accepted_at TEXT,
+                    rejected_at TEXT,
+                    prepared_at TEXT,
+                    ready_at TEXT,
+                    out_for_delivery_at TEXT,
+                    delivered_at TEXT,
+                    cancelled_at TEXT,
+                    rejection_reason TEXT
                 );
                 CREATE TABLE IF NOT EXISTS order_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -141,6 +150,7 @@ class Database:
             )
             self._seed_test_menu(db)
             self._migrate_legacy_orders(db)
+            migrate_customizations(db)  # Run custom migrations
 
     def load_customer_cart(self, customer_key):
         with self.connection() as db:
@@ -331,26 +341,65 @@ class Database:
         if cart.delivery == "Delivery" and not re.search(r"धरान|\bdharan\b", cart.address, re.I):
             raise ValueError("Delivery is currently available only within Dharan")
         now = utc_now()
+        confirmation_key = getattr(cart, "confirmation_key", "")
         with self.connection() as db:
+            if confirmation_key:
+                existing = db.execute("SELECT order_id FROM orders WHERE confirmation_key=?", (confirmation_key,)).fetchone()
+                if existing:
+                    return self.get_order(existing["order_id"], db=db)
             db.execute("INSERT INTO customers(phone, name, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE customers.name END, updated_at=excluded.updated_at",
                        (phone, customer_name, now, now))
             customer_id = db.execute("SELECT id FROM customers WHERE phone=?", (phone,)).fetchone()[0]
             cursor = db.execute("""
                 INSERT INTO orders(order_id, customer_id, customer_phone, customer_name, status, total, fulfillment, address,
-                                   special_instructions, created_at, updated_at)
-                VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
-            """, (customer_id, phone, customer_name, cart.delivery, cart.address, cart.special_instructions, now, now))
+                                   special_instructions, general_note, confirmation_key, created_at, updated_at)
+                VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?)
+            """, (customer_id, phone, customer_name, cart.delivery, cart.address,
+                  getattr(cart, "special_instructions", ""), getattr(cart, "general_note", ""),
+                  confirmation_key or None, now, now))
             order_row_id = cursor.lastrowid
             order_id = f"ISH-{uuid.uuid4().hex[:8].upper()}"
             total = 0
+            item_customizations = getattr(cart, "item_customizations", {})
             for name, quantity in cart.items.items():
                 product = db.execute("SELECT id, name, price FROM products WHERE name=? COLLATE NOCASE AND archived=0 AND available=1", (name,)).fetchone()
                 if not product:
                     raise ValueError(f"Product is unavailable: {name}")
-                line_total = int(product["price"]) * int(quantity)
+                custom = item_customizations.get(name, {}) if isinstance(item_customizations, dict) else {}
+                selected_extras = list(dict.fromkeys(str(x).strip() for x in custom.get("selected_extras", []) if str(x).strip()))
+                removed = list(dict.fromkeys(str(x).strip() for x in custom.get("removed_ingredients", []) if str(x).strip()))
+                preparation = list(dict.fromkeys(str(x).strip() for x in custom.get("preparation_preferences", []) if str(x).strip()))
+                packaging = list(dict.fromkeys(str(x).strip() for x in custom.get("packaging_preferences", []) if str(x).strip()))
+                instructions = str(custom.get("special_instructions", "")).strip()[:1000]
+                customization_charge = 0
+                uncertain = 0
+                for extra_name in selected_extras:
+                    option = db.execute("SELECT price FROM customization_options WHERE name=? COLLATE NOCASE AND available=1", (extra_name,)).fetchone()
+                    if not option or option["price"] is None:
+                        uncertain = 1
+                    else:
+                        customization_charge += int(option["price"])
+                line_total = int(product["price"] + customization_charge) * int(quantity)
                 total += line_total
-                db.execute("INSERT INTO order_items(order_id, product_id, product_name, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?, ?)",
-                           (order_row_id, product["id"], product["name"], quantity, product["price"], line_total))
+                cursor_item = db.execute("""
+                    INSERT INTO order_items(order_id, product_id, product_name, quantity, unit_price, line_total,
+                        selected_extras_json, removed_ingredients_json, preparation_preferences_json,
+                        packaging_preferences_json, special_instructions, customization_charge, customization_uncertain)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (order_row_id, product["id"], product["name"], quantity, product["price"], line_total,
+                      json.dumps(selected_extras, ensure_ascii=False), json.dumps(removed, ensure_ascii=False),
+                      json.dumps(preparation, ensure_ascii=False), json.dumps(packaging, ensure_ascii=False),
+                      instructions, customization_charge, uncertain))
+                item_id = cursor_item.lastrowid
+                for extra_name in selected_extras:
+                    option = db.execute("SELECT name, category, price FROM customization_options WHERE name=? COLLATE NOCASE", (extra_name,)).fetchone()
+                    if option:
+                        charge = int(option["price"] or 0)
+                        db.execute("""
+                            INSERT INTO order_item_customizations(order_item_id, option_name, category, unit_price, quantity, line_charge, uncertain_pricing)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """, (item_id, option["name"], option["category"], option["price"], quantity,
+                              charge * quantity, int(option["price"] is None)))
             db.execute("UPDATE orders SET order_id=?, total=?, updated_at=? WHERE id=?", (order_id, total, now, order_row_id))
             db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, NULL, 'pending', ?)", (order_row_id, now))
             return self.get_order(order_id, db=db)
@@ -367,8 +416,25 @@ class Database:
                 return None
             data = dict(order)
             data["notification_sent"] = bool(data["notification_sent"])
-            data["items"] = [dict(row) for row in db.execute("SELECT product_name AS name, quantity, unit_price, line_total FROM order_items WHERE order_id=? ORDER BY id", (data["id"],))]
-            data["id"] = data.pop("id")
+            data["items"] = []
+            item_rows = db.execute("""
+                SELECT id, product_name AS name, quantity, unit_price, line_total,
+                       selected_extras_json, removed_ingredients_json, preparation_preferences_json,
+                       packaging_preferences_json, special_instructions, customization_charge, customization_uncertain
+                FROM order_items WHERE order_id=? ORDER BY id
+            """, (data["id"],)).fetchall()
+            for row in item_rows:
+                item = dict(row)
+                for json_field in ("selected_extras_json", "removed_ingredients_json", "preparation_preferences_json", "packaging_preferences_json"):
+                    try:
+                        item[json_field] = json.loads(item[json_field] or "[]")
+                    except json.JSONDecodeError:
+                        item[json_field] = []
+                item["selected_extras"] = item.pop("selected_extras_json")
+                item["removed_ingredients"] = item.pop("removed_ingredients_json")
+                item["preparation_preferences"] = item.pop("preparation_preferences_json")
+                item["packaging_preferences"] = item.pop("packaging_preferences_json")
+                data["items"].append(item)
             return data
         finally:
             if own:
@@ -464,18 +530,33 @@ class Database:
         with self.connection() as db:
             return self._order_rows(db, where, params, query=query, status=status)
 
-    def update_status(self, order_id, status):
-        allowed = {"pending", "preparing", "ready", "completed", "cancelled"}
+    def update_status(self, order_id, status, rejection_reason=""):
+        allowed = {"pending", "accepted", "rejected", "preparing", "ready", "out_for_delivery", "delivered", "cancelled", "completed"}
         if status not in allowed:
             raise ValueError("Invalid order status")
         now = utc_now()
+        timestamp_columns = {
+            "accepted": "accepted_at", "rejected": "rejected_at", "preparing": "prepared_at",
+            "ready": "ready_at", "out_for_delivery": "out_for_delivery_at",
+            "delivered": "delivered_at", "completed": "delivered_at", "cancelled": "cancelled_at",
+        }
         with self.connection() as db:
-            row = db.execute("SELECT id, status FROM orders WHERE order_id=?", (order_id,)).fetchone()
+            row = db.execute("SELECT id, status, customer_phone, customer_name FROM orders WHERE order_id=?", (order_id,)).fetchone()
             if not row:
                 return None
-            if row["status"] != status:
-                db.execute("UPDATE orders SET status=?, updated_at=? WHERE id=?", (status, now, row["id"]))
-                db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, ?, ?, ?)", (row["id"], row["status"], status, now))
+            if row["status"] == status:
+                return self.get_order(order_id, db)
+            updates = ["status=?, updated_at=?"]
+            params = [status, now]
+            if status in timestamp_columns:
+                updates.append(timestamp_columns[status] + "=?")
+                params.append(now)
+            if status == "rejected":
+                updates.append("rejection_reason=?")
+                params.append(str(rejection_reason or "").strip()[:500])
+            params.append(row["id"])
+            db.execute("UPDATE orders SET " + ", ".join(updates) + " WHERE id=?", params)
+            db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, ?, ?, ?)", (row["id"], row["status"], status, now))
             return self.get_order(order_id, db)
 
     def list_customers(self, query=None):
@@ -499,6 +580,60 @@ class Database:
             if not row:
                 return None
             return {"customer": dict(row), "orders": self._order_rows(db, " WHERE c.id=?", [customer_id])}
+
+    def list_customizations(self, include_unavailable=True, product_id=None):
+        clauses, params = [], []
+        if not include_unavailable:
+            clauses.append("co.available=1")
+        if product_id:
+            clauses.append("co.id IN (SELECT option_id FROM product_customizations WHERE product_id=? )")
+            params.append(product_id)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connection() as db:
+            rows = db.execute("SELECT * FROM customization_options co" + where + " ORDER BY category, name", params).fetchall()
+            return [dict(row) for row in rows]
+
+    def save_customization(self, payload, option_id=None):
+        name = str(payload.get("name", "")).strip()
+        category = str(payload.get("category", "extra")).strip().casefold()
+        if not name:
+            raise ValueError("Customization name is required")
+        if category not in {"extra", "removal", "preparation", "spice", "packaging", "instruction"}:
+            raise ValueError("Invalid customization category")
+        price = payload.get("price")
+        if price is not None:
+            try:
+                price = int(price)
+            except (TypeError, ValueError):
+                raise ValueError("Customization price must be a whole number or null")
+            if price < 0:
+                raise ValueError("Customization price must be zero or greater")
+        now = utc_now()
+        with self.connection() as db:
+            if option_id is None:
+                cursor = db.execute("""
+                    INSERT INTO customization_options(name, category, price, available, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (name, category, price, int(bool(payload.get("available", True))), now, now))
+                option_id = cursor.lastrowid
+            else:
+                cursor = db.execute("""
+                    UPDATE customization_options SET name=?, category=?, price=?, available=?, updated_at=? WHERE id=?
+                """, (name, category, price, int(bool(payload.get("available", True))), now, option_id))
+                if cursor.rowcount == 0:
+                    raise KeyError("Customization not found")
+            product_ids = payload.get("product_ids")
+            if isinstance(product_ids, list):
+                db.execute("DELETE FROM product_customizations WHERE option_id=?", (option_id,))
+                for product_id in product_ids:
+                    db.execute("INSERT OR IGNORE INTO product_customizations(product_id, option_id) VALUES (?, ?)", (int(product_id), option_id))
+            row = db.execute("SELECT * FROM customization_options WHERE id=?", (option_id,)).fetchone()
+            return dict(row)
+
+    def delete_customization(self, option_id):
+        with self.connection() as db:
+            cursor = db.execute("DELETE FROM customization_options WHERE id=?", (option_id,))
+            return cursor.rowcount > 0
 
 
 # Shared app repository; SQLite connections are short-lived and safe across worker threads.

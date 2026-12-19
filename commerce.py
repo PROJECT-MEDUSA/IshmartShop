@@ -63,6 +63,9 @@ class Cart:
         self.pending_items = []
         self.awaiting_confirmation = False
         self.last_item = ""
+        self.item_customizations = {}
+        self.general_note = ""
+        self.confirmation_key = ""
 
     @classmethod
     def from_dict(cls, state):
@@ -94,6 +97,9 @@ class Cart:
             "pending_items": self.pending_items,
             "awaiting_confirmation": self.awaiting_confirmation,
             "last_item": self.last_item,
+            "item_customizations": self.item_customizations,
+            "general_note": self.general_note,
+            "confirmation_key": self.confirmation_key,
         }
 
     @classmethod
@@ -113,6 +119,7 @@ class Cart:
     def set_quantity(self, item, quantity):
         if quantity <= 0:
             self.items.pop(item["name"], None)
+            self.item_customizations.pop(item["name"], None)
         else:
             self.items[item["name"]] = quantity
         self.last_item = item["name"]
@@ -120,6 +127,7 @@ class Cart:
 
     def remove(self, item):
         self.items.pop(item["name"], None)
+        self.item_customizations.pop(item["name"], None)
         self.last_item = item["name"]
         self._changed()
 
@@ -141,6 +149,8 @@ class Cart:
         self.pending_items = []
         self.awaiting_confirmation = False
         self.last_item = ""
+        self.item_customizations.clear()
+        self.general_note = ""
 
     def total(self, items=None, database=None):
         products = items if items is not None else current_products(database)
