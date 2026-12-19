@@ -199,7 +199,7 @@ class WhatsAppOrderingTests(unittest.TestCase):
         conflict_answer = self.send("Dharan ra Itahari")
         self.assertIn("Maaf garnuhola hajur, ahile hami Dharan bhitra matra delivery garna sakchhau.", conflict_answer)
 
-    def test_delivery_remains_limited_to_dharan_when_settings_are_broadened(self):
+    def test_delivery_uses_configured_service_areas(self):
         self.db.set_business_setting("service_areas", ["Dharan", "Itahari"])
         self.send("2 chicken momo")
         self.send("checkout")
@@ -208,8 +208,10 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.send("delivery")
         answer = self.send("Ward 4, Itahari")
         cart = Cart.load(self.db, self.phone)
-        self.assertFalse(cart.address_validated)
-        self.assertIn("Dharan bhitra matra delivery", answer)
+        self.assertTrue(cart.address_validated)
+        self.assertIn("confirm", answer.lower())
+        order = self.db.create_order(cart, cart.customer_phone, cart.customer_name)
+        self.assertEqual(order["address"], "Ward 4, Itahari")
 
     def test_outside_dharan_location_is_rejected_even_for_pickup(self):
         self.send("2 chicken momo")

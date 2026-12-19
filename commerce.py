@@ -348,7 +348,10 @@ def _has_specific_address(address):
 
 
 def _service_area_status(address, repository):
-    areas = ["Dharan"]
+    configured_areas = repository.get_business_setting("service_areas", ["Dharan"])
+    areas = [str(area).strip() for area in configured_areas if str(area).strip()] if isinstance(configured_areas, list) else ["Dharan"]
+    if not areas:
+        areas = ["Dharan"]
     folded = address.casefold()
     def contains_location(area):
         names = [area, *LOCATION_SCRIPT_ALIASES.get(area.casefold(), ())]
@@ -368,7 +371,11 @@ def _service_area_status(address, repository):
 
 
 def _area_rejection(repository):
-    return SERVICE_AREA_MESSAGE
+    configured_areas = repository.get_business_setting("service_areas", ["Dharan"])
+    areas = [str(area).strip() for area in configured_areas if str(area).strip()] if isinstance(configured_areas, list) else ["Dharan"]
+    if areas == ["Dharan"]:
+        return SERVICE_AREA_MESSAGE
+    return f"Maaf garnuhola hajur, ahile hami {', '.join(areas)} bhitra matra delivery garna sakchhau."
 
 
 def _next_checkout_question(cart, repository):
@@ -389,7 +396,9 @@ def _next_checkout_question(cart, repository):
     if not cart.address_validated:
         cart.pending_question = "address"
         if cart.delivery == "Delivery":
-            return "Hajur ko delivery location kata ho? Dharan bhitra ko exact address wa landmark pathaunu hola."
+            areas = repository.get_business_setting("service_areas", ["Dharan"])
+            area_label = ", ".join(str(area).strip() for area in areas if str(area).strip()) or "Dharan"
+            return f"Hajur ko delivery location kata ho? {area_label} bhitra ko exact address wa landmark pathaunu hola."
         return "Order complete garna hajur ko location wa exact address/landmark pani dinu hola."
     cart.pending_question = ""
     cart.state = "awaiting_customer_confirmation"
@@ -409,7 +418,9 @@ def _save_address(cart, address, repository, city_reply=False):
     if status == "ambiguous" and cart.delivery == "Delivery":
         cart.address_candidate = candidate
         cart.pending_question = "city"
-        return "Hajur ko delivery location kun city/municipality ma parcha? Hami ahile Dharan bhitra matra delivery garchhau."
+        areas = repository.get_business_setting("service_areas", ["Dharan"])
+        area_label = ", ".join(str(area).strip() for area in areas if str(area).strip()) or "Dharan"
+        return f"Hajur ko delivery location kun city/municipality ma parcha? Hami ahile {area_label} bhitra matra delivery garchhau."
     if not _has_specific_address(candidate):
         cart.address_candidate = candidate
         cart.pending_question = "address"

@@ -50,6 +50,7 @@ class MongoDatabase:
         if not self.path.exists():
             return
         if self.collection("migration_state").find_one({"_id": "sqlite_import_v1"}):
+            self._migrate_missing_sqlite_orders()
             return
 
         connection = sqlite3.connect(str(self.path), timeout=15)
@@ -97,6 +98,8 @@ class MongoDatabase:
                 customers = {r["id"]: dict(r) for r in connection.execute("SELECT * FROM customers")}
                 for row in connection.execute("SELECT * FROM orders"):
                     data = dict(row)
+                    if not data.get("confirmation_key"):
+                        data.pop("confirmation_key", None)
                     customer = customers.get(data.get("customer_id")) or {}
                     data["customer_name"] = customer.get("name") or data.get("customer_name", "")
                     data["customer_phone"] = customer.get("phone") or data.get("customer_phone", "")
@@ -153,13 +156,99 @@ class MongoDatabase:
             for name in ("categories", "customers", "products", "orders", "order_items", "order_status_history", "customization_options"):
                 docs = self.collection(name).find({}, {"id": 1})
                 max_id = max((int(d["id"]) for d in docs if d.get("id") is not None), default=0)
-                self.collection("counters").update_one({"_id": name}, {"$set": {"seq": max_id}}, upsert=True)
+                self.collection("counters").update_one({"_id": name}, {"$max": {"seq": max_id}}, upsert=True)
 
             self.collection("migration_state").replace_one(
                 {"_id": "sqlite_import_v1"},
                 {"_id": "sqlite_import_v1", "completed_at": utc_now(), "source": str(self.path)},
                 upsert=True,
             )
+        finally:
+            connection.close()
+
+    def _migrate_missing_sqlite_orders(self):
+        connection = sqlite3.connect(str(self.path), timeout=15)
+        connection.row_factory = sqlite3.Row
+        try:
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "orders" not in tables:
+                return
+            customers = {}
+            if "customers" in tables:
+                customers = {row["id"]: dict(row) for row in connection.execute("SELECT * FROM customers")}
+            for source_row in connection.execute("SELECT * FROM orders"):
+                source = dict(source_row)
+                if self.collection("orders").find_one({"order_id": source["order_id"]}):
+                    continue
+                customer = customers.get(source.get("customer_id"), {})
+                phone = str(customer.get("phone") or source.get("customer_phone") or "")
+                mongo_customer = self.collection("customers").find_one({"phone": phone}) if phone else None
+                if mongo_customer:
+                    customer_id = mongo_customer["id"]
+                else:
+                    customer_id = self._next_id("customers")
+                    self.collection("customers").insert_one({
+                        "id": customer_id, "phone": phone,
+                        "name": customer.get("name") or source.get("customer_name", ""),
+                        "created_at": customer.get("created_at") or source.get("created_at") or utc_now(),
+                        "updated_at": customer.get("updated_at") or source.get("updated_at") or utc_now(),
+                    })
+
+                order_id = self._next_id("orders")
+                order = dict(source)
+                order.update({
+                    "id": order_id, "customer_id": customer_id, "customer_phone": phone,
+                    "customer_name": customer.get("name") or source.get("customer_name", ""),
+                    "customer_chat_id": source.get("customer_chat_id", "") or "",
+                    "notification_sent": bool(source.get("notification_sent", 0)),
+                    "created_at": source.get("created_at") or utc_now(),
+                    "updated_at": source.get("updated_at") or source.get("created_at") or utc_now(),
+                    "accepted_by": source.get("accepted_by", "") or "",
+                    "rejected_by": source.get("rejected_by", "") or "",
+                })
+                order.pop("_id", None)
+                if not order.get("confirmation_key"):
+                    order.pop("confirmation_key", None)
+
+                items = []
+                if "order_items" in tables:
+                    for source_item in connection.execute("SELECT * FROM order_items WHERE order_id=?", (source["id"],)):
+                        item = dict(source_item)
+                        item["id"] = self._next_id("order_items")
+                        item["order_id"] = order_id
+                        for field in ("selected_extras_json", "removed_ingredients_json", "preparation_preferences_json", "packaging_preferences_json"):
+                            try:
+                                item[field] = json.loads(item.get(field) or "[]")
+                            except (json.JSONDecodeError, TypeError):
+                                item[field] = []
+                        item["customization_charge"] = int(item.get("customization_charge") or 0)
+                        item["customization_uncertain"] = bool(item.get("customization_uncertain", 0))
+                        items.append(item)
+
+                history = []
+                if "order_status_history" in tables:
+                    for source_history in connection.execute("SELECT * FROM order_status_history WHERE order_id=? ORDER BY id", (source["id"],)):
+                        entry = dict(source_history)
+                        entry["id"] = self._next_id("order_status_history")
+                        entry["order_id"] = order_id
+                        history.append(entry)
+                if not history:
+                    history.append({
+                        "id": self._next_id("order_status_history"), "order_id": order_id,
+                        "old_status": None, "new_status": order.get("status", "pending"),
+                        "changed_at": order["created_at"],
+                    })
+
+                try:
+                    self.collection("orders").insert_one(order)
+                    if items:
+                        self.collection("order_items").insert_many(items)
+                    self.collection("order_status_history").insert_many(history)
+                except Exception:
+                    self.collection("order_items").delete_many({"order_id": order_id})
+                    self.collection("order_status_history").delete_many({"order_id": order_id})
+                    self.collection("orders").delete_one({"id": order_id})
+                    raise
         finally:
             connection.close()
 
@@ -190,6 +279,42 @@ class MongoDatabase:
         rows = list(self.collection("products").find(query).sort([("category", 1), ("name", 1)]))
         return [self._clean_doc(row) for row in rows]
 
+    def list_categories(self):
+        return [self._clean_doc(row) for row in self.collection("categories").find({}).sort("name", 1)]
+
+    def save_category(self, payload, category_id=None):
+        name = str(payload.get("name", "")).strip()
+        if not name or len(name) > 80:
+            raise ValueError("Category name must contain 1-80 characters")
+        now = utc_now()
+        if category_id is None:
+            category_id = self._next_id("categories")
+            data = {"id": category_id, "created_at": now}
+            old_name = ""
+        else:
+            data = self.collection("categories").find_one({"id": int(category_id)})
+            if not data:
+                raise KeyError("Category not found")
+            old_name = data.get("name", "")
+        data.update({"name": name, "updated_at": now})
+        try:
+            self.collection("categories").replace_one({"id": int(category_id)}, data, upsert=True)
+        except DuplicateKeyError as exc:
+            raise ValueError("Category name already exists") from exc
+        if old_name and old_name != name:
+            self.collection("products").update_many(
+                {"category": old_name}, {"$set": {"category": name, "updated_at": now}}
+            )
+        return self._clean_doc(data)
+
+    def delete_category(self, category_id):
+        category = self.collection("categories").find_one({"id": int(category_id)})
+        if not category:
+            return False
+        if self.collection("products").count_documents({"category": category["name"]}):
+            raise ValueError("Move or reassign products before deleting this category")
+        return self.collection("categories").delete_one({"id": int(category_id)}).deleted_count > 0
+
     def _clean_doc(self, row):
         data = dict(row)
         data.pop("_id", None)
@@ -207,6 +332,18 @@ class MongoDatabase:
         if price < 0:
             raise ValueError("Price must be zero or greater")
         now = utc_now()
+        category_name = str(product.get("category", "Uncategorized")).strip() or "Uncategorized"
+        category = self.collection("categories").find_one({"name": re.compile("^" + re.escape(category_name) + "$", re.I)})
+        if category:
+            category_name = category["name"]
+        else:
+            try:
+                category_id = self._next_id("categories")
+                self.collection("categories").insert_one({"id": category_id, "name": category_name, "created_at": now, "updated_at": now})
+            except DuplicateKeyError:
+                category = self.collection("categories").find_one({"name": re.compile("^" + re.escape(category_name) + "$", re.I)})
+                if category:
+                    category_name = category["name"]
         if product_id is None:
             product_id = self._next_id("products")
             data = {"id": product_id, "created_at": now, "is_test_data": False}
@@ -219,7 +356,7 @@ class MongoDatabase:
             "name": name,
             "description": str(product.get("description", "")),
             "price": price,
-            "category": str(product.get("category", "Uncategorized")).strip() or "Uncategorized",
+            "category": category_name,
             "aliases": list(product.get("aliases", [])),
             "available": bool(product.get("available", True)),
             "archived": bool(data.get("archived", False)),
@@ -243,6 +380,11 @@ class MongoDatabase:
         )
         return result.matched_count > 0
 
+    def delete_product(self, product_id):
+        product_id = int(product_id)
+        self.collection("product_customizations").delete_many({"product_id": product_id})
+        return self.collection("products").delete_one({"id": product_id}).deleted_count > 0
+
     def create_order(self, cart, customer_phone, customer_name=""):
         phone = normalize_phone(customer_phone)
         if not getattr(cart, "items", None):
@@ -258,8 +400,10 @@ class MongoDatabase:
             raise ValueError("Choose delivery or pickup before confirming")
         if not cart.address.strip() or not getattr(cart, "address_validated", False):
             raise ValueError("A specific customer location or address is required")
-        if cart.delivery == "Delivery" and not re.search(r"धरान|\bdharan\b", cart.address, re.I):
-            raise ValueError("Delivery is currently available only within Dharan")
+        areas = self.get_business_setting("service_areas", ["Dharan"])
+        areas = [str(area).strip() for area in areas if str(area).strip()] if isinstance(areas, list) else ["Dharan"]
+        if cart.delivery == "Delivery" and not any(re.search(rf"(?<!\w){re.escape(area)}(?!\w)", cart.address, re.I) for area in areas):
+            raise ValueError(f"Delivery is currently available only within {', '.join(areas or ['Dharan'])}")
 
         now = utc_now()
         confirmation_key = getattr(cart, "confirmation_key", "")
@@ -314,20 +458,34 @@ class MongoDatabase:
 
         order = {
             "id": order_row_id, "order_id": order_id, "customer_id": customer_id,
-            "customer_phone": phone, "customer_name": customer_name, "status": "pending",
+            "customer_phone": phone, "customer_name": customer_name,
+            "customer_chat_id": str(getattr(cart, "customer_chat_id", "") or ""), "status": "pending",
             "total": total, "fulfillment": cart.delivery, "address": cart.address,
             "special_instructions": getattr(cart, "special_instructions", ""),
-            "general_note": getattr(cart, "general_note", ""), "confirmation_key": confirmation_key or None,
+            "general_note": getattr(cart, "general_note", ""),
             "notification_sent": False, "notification_pending": False, "notification_attempts": 0,
             "notification_error": "", "created_at": now, "updated_at": now,
+            "accepted_by": "", "rejected_by": "",
+            "acceptance_notification_status": "", "acceptance_notification_attempts": 0,
+            "acceptance_notification_error": "", "rejection_notification_status": "",
+            "rejection_notification_attempts": 0, "rejection_notification_error": "",
         }
+        if confirmation_key:
+            order["confirmation_key"] = confirmation_key
         try:
             self.collection("orders").insert_one(order)
-            self.collection("order_items").insert_many(items)
-            self.collection("order_status_history").insert_one({
-                "id": self._next_id("order_status_history"), "order_id": order_row_id,
-                "old_status": None, "new_status": "pending", "changed_at": now,
-            })
+            try:
+                if items:
+                    self.collection("order_items").insert_many(items)
+                self.collection("order_status_history").insert_one({
+                    "id": self._next_id("order_status_history"), "order_id": order_row_id,
+                    "old_status": None, "new_status": "pending", "changed_at": now,
+                })
+            except Exception:
+                self.collection("order_items").delete_many({"order_id": order_row_id})
+                self.collection("order_status_history").delete_many({"order_id": order_row_id})
+                self.collection("orders").delete_one({"id": order_row_id})
+                raise
         except DuplicateKeyError:
             if confirmation_key:
                 existing = self.collection("orders").find_one({"confirmation_key": confirmation_key})
@@ -368,6 +526,9 @@ class MongoDatabase:
             {"event_key": str(event_key)}, {"$setOnInsert": {"processed_at": utc_now()}}, upsert=True
         )
         return result.upserted_id is not None
+
+    def release_webhook(self, event_key):
+        self.collection("processed_webhook_events").delete_one({"event_key": str(event_key)})
 
     def dashboard(self, date_from=None, date_to=None):
         query = {}
@@ -439,15 +600,16 @@ class MongoDatabase:
             orders = filtered
         return [self._order_summary(order) for order in sorted(orders, key=lambda o: o.get("created_at", ""), reverse=True)]
 
-    def update_status(self, order_id, status, rejection_reason=""):
+    def update_status(self, order_id, status, rejection_reason="", admin_identity="admin", return_change=False):
         allowed = {"pending", "accepted", "rejected", "preparing", "ready", "out_for_delivery", "delivered", "cancelled", "completed"}
         if status not in allowed:
             raise ValueError("Invalid order status")
         order = self.collection("orders").find_one({"order_id": order_id})
         if not order:
-            return None
+            return (None, False) if return_change else None
         if order.get("status") == status:
-            return self.get_order(order_id)
+            result = self.get_order(order_id)
+            return (result, False) if return_change else result
         now = utc_now()
         updates = {"status": status, "updated_at": now}
         timestamp_columns = {
@@ -459,12 +621,44 @@ class MongoDatabase:
             updates[timestamp_columns[status]] = now
         if status == "rejected":
             updates["rejection_reason"] = str(rejection_reason or "").strip()[:500]
-        self.collection("orders").update_one({"id": order["id"]}, {"$set": updates})
+            updates["rejected_by"] = str(admin_identity or "admin")[:120]
+        if status == "accepted":
+            updates["accepted_by"] = str(admin_identity or "admin")[:120]
+        changed = self.collection("orders").update_one(
+            {"id": order["id"], "status": order.get("status")}, {"$set": updates}
+        ).matched_count == 1
+        if not changed:
+            result = self.get_order(order_id)
+            return (result, False) if return_change else result
         self.collection("order_status_history").insert_one({
             "id": self._next_id("order_status_history"), "order_id": order["id"],
             "old_status": order.get("status"), "new_status": status, "changed_at": now,
         })
-        return self.get_order(order_id)
+        result = self.get_order(order_id)
+        return (result, True) if return_change else result
+
+    def claim_order_notification(self, order_id, kind):
+        if kind not in {"acceptance", "rejection"}:
+            raise ValueError("Invalid order notification kind")
+        status_column = f"{kind}_notification_status"
+        attempts_column = f"{kind}_notification_attempts"
+        result = self.collection("orders").update_one(
+            {"order_id": order_id, status_column: {"$in": ["", "failed", None]}},
+            {"$set": {status_column: "sending", "updated_at": utc_now()}, "$inc": {attempts_column: 1}},
+        )
+        return result.matched_count == 1
+
+    def finish_order_notification(self, order_id, kind, delivered, error=""):
+        if kind not in {"acceptance", "rejection"}:
+            raise ValueError("Invalid order notification kind")
+        self.collection("orders").update_one(
+            {"order_id": order_id},
+            {"$set": {
+                f"{kind}_notification_status": "sent" if delivered else "failed",
+                f"{kind}_notification_error": "" if delivered else str(error)[:500],
+                "notification_sent": bool(delivered), "updated_at": utc_now(),
+            }},
+        )
 
     def list_customers(self, query=None):
         mongo_query = {}

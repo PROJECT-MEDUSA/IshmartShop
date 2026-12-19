@@ -39,6 +39,7 @@ class DashboardIntegrationTests(unittest.TestCase):
             connection.execute("DELETE FROM products")
             connection.execute("DELETE FROM categories")
             db._seed_test_menu(connection)
+        db.set_business_setting("service_areas", ["Dharan"])
         self.client.cookies.clear()
 
     def test_authentication_and_product_crud_updates_bot_menu(self):
@@ -125,12 +126,12 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(detail["orders"][0]["order_id"], order["order_id"])
         self.assertEqual(self.client.get("/admin").status_code, 200)
 
-    def test_delivery_service_area_cannot_be_broadened_from_dharan(self):
+    def test_delivery_service_areas_are_persisted_and_used(self):
         self.assertEqual(self.client.get("/api/business-settings").status_code, 401)
         self.client.post("/api/admin/login", json={"password": "test-password-123"})
         updated = self.client.put("/api/business-settings", json={"service_areas": ["Dharan", "Itahari"]})
-        self.assertEqual(updated.status_code, 400)
-        self.assertEqual(self.client.get("/api/business-settings").json()["service_areas"], ["Dharan"])
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(self.client.get("/api/business-settings").json()["service_areas"], ["Dharan", "Itahari"])
         allowed = self.client.put("/api/business-settings", json={"service_areas": ["Dharan"]})
         self.assertEqual(allowed.status_code, 200)
         invalid = self.client.put("/api/business-settings", json={"service_areas": []})
@@ -160,6 +161,32 @@ class DashboardIntegrationTests(unittest.TestCase):
             self.assertEqual(self.client.post("/waha", json=payload).status_code, 200)
             self.assertEqual(self.client.post("/webhook/waha", json=payload).status_code, 200)
         self.assertEqual(Cart.load(db, "9800000003@c.us").items["Buff Momo"], 1)
+
+        chat = "9800000003@c.us"
+        cart = Cart.load(db, chat)
+        cart.customer_name = "Webhook Customer"
+        cart.customer_phone = "9779800000003"
+        cart.contact_confirmed = True
+        cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Bijaypur, Dharan"
+        cart.address_validated = True
+        cart.state = "awaiting_customer_confirmation"
+        cart.awaiting_confirmation = True
+        cart.save(db, chat)
+        confirmation = {"id": "evt-test-confirm", "payload": {"from": chat, "body": "confirm"}}
+        with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)):
+            self.client.post("/waha", json=confirmation)
+            self.client.post("/webhook/waha", json=confirmation)
+        self.assertEqual(len(db.list_orders(status="pending")), 1)
+
+    def test_failed_webhook_handler_releases_claim_for_retry(self):
+        client = TestClient(app_module.app, raise_server_exceptions=False)
+        payload = {"id": "evt-retry-after-failure", "payload": {"from": "9800000098@c.us", "body": "confirm"}}
+        with patch.object(app_module, "handle", new=AsyncMock(side_effect=RuntimeError("temporary failure"))):
+            response = client.post("/waha", json=payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(db.claim_webhook("evt-retry-after-failure"))
 
     def test_legacy_json_orders_migrate_once_with_price_snapshot(self):
         original_path = database_module.LEGACY_ORDERS
@@ -198,6 +225,113 @@ class DashboardIntegrationTests(unittest.TestCase):
         detail = self.client.get(f"/api/orders/{order['order_id']}").json()
         self.assertEqual(detail["status"], "rejected")
         self.assertEqual(detail["rejection_reason"], "Kitchen closed")
+
+    def test_customer_confirmation_is_visible_as_pending_order(self):
+        self.client.post("/api/admin/login", json={"password": "test-password-123"})
+        chat = "9800000061@c.us"
+        with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)):
+            import asyncio
+            for text in ("2 chicken momo", "checkout", "yes", "pickup", "Ward 5, Bijaypur, Dharan", "confirm"):
+                asyncio.run(app_module.handle(chat, text, "Maya Rai"))
+
+        pending = self.client.get("/api/orders?status=pending")
+        self.assertEqual(pending.status_code, 200)
+        order = pending.json()[0]
+        self.assertEqual(order["customer_name"], "Maya Rai")
+        self.assertEqual(order["customer_phone"], "9779800000061")
+        detail = self.client.get(f"/api/orders/{order['order_id']}").json()
+        self.assertEqual(detail["customer_chat_id"], chat)
+        self.assertEqual(detail["address"], "Ward 5, Bijaypur, Dharan")
+        self.assertEqual(detail["items"][0]["quantity"], 2)
+
+    def test_accept_sends_one_exact_customer_notification_and_records_admin(self):
+        self.client.post("/api/admin/login", json={"password": "test-password-123"})
+        cart = Cart()
+        process_customer_message(cart, "chicken momo 1")
+        cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Bijaypur, Dharan"
+        cart.address_validated = True
+        cart.customer_phone = "9779800000062"
+        cart.contact_confirmed = True
+        cart.customer_name = "Accept Customer"
+        cart.customer_chat_id = "9800000062@lid"
+        order = db.create_order(cart, cart.customer_phone, cart.customer_name)
+        with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)) as send_mock:
+            first = self.client.patch(f"/api/orders/{order['order_id']}", json={"status": "accepted"})
+            duplicate = self.client.patch(f"/api/orders/{order['order_id']}", json={"status": "accepted"})
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(duplicate.status_code, 200)
+        customer_calls = [call for call in send_mock.await_args_list if call.args[0] == cart.customer_chat_id]
+        self.assertEqual(len(customer_calls), 1)
+        self.assertEqual(customer_calls[0].args[1], "Namaste! Your order has been accepted by IshmartShop. Our shopkeeper will call you shortly to confirm the details. Thank you for ordering with us!")
+        detail = self.client.get(f"/api/orders/{order['order_id']}").json()
+        self.assertEqual(detail["status"], "accepted")
+        self.assertTrue(detail["accepted_at"])
+        self.assertEqual(detail["accepted_by"], "admin")
+        self.assertEqual(detail["acceptance_notification_status"], "sent")
+
+    def test_reject_requires_reason_sends_reason_and_deduplicates(self):
+        self.client.post("/api/admin/login", json={"password": "test-password-123"})
+        cart = Cart()
+        process_customer_message(cart, "chicken momo 1")
+        cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Bijaypur, Dharan"
+        cart.address_validated = True
+        cart.customer_phone = "9779800000063"
+        cart.contact_confirmed = True
+        cart.customer_name = "Reject Customer"
+        cart.customer_chat_id = "9800000063@c.us"
+        order = db.create_order(cart, cart.customer_phone, cart.customer_name)
+        self.assertEqual(self.client.patch(f"/api/orders/{order['order_id']}", json={"status": "rejected"}).status_code, 400)
+        with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)) as send_mock:
+            self.client.patch(f"/api/orders/{order['order_id']}", json={"status": "rejected", "rejection_reason": "Kitchen is closed"})
+            self.client.patch(f"/api/orders/{order['order_id']}", json={"status": "rejected", "rejection_reason": "Kitchen is closed"})
+
+        customer_calls = [call for call in send_mock.await_args_list if call.args[0] == cart.customer_chat_id]
+        self.assertEqual(len(customer_calls), 1)
+        self.assertEqual(customer_calls[0].args[1], "Namaste! Sorry, we cannot process your IshmartShop order. Reason: Kitchen is closed. We apologize for the inconvenience.")
+        detail = self.client.get(f"/api/orders/{order['order_id']}").json()
+        self.assertEqual(detail["rejection_reason"], "Kitchen is closed")
+        self.assertTrue(detail["rejected_at"])
+        self.assertEqual(detail["rejected_by"], "admin")
+
+    def test_failed_notification_can_be_retried_without_reverting_order(self):
+        self.client.post("/api/admin/login", json={"password": "test-password-123"})
+        cart = Cart()
+        process_customer_message(cart, "chicken momo 1")
+        cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Bijaypur, Dharan"
+        cart.address_validated = True
+        cart.customer_phone = "9779800000064"
+        cart.contact_confirmed = True
+        cart.customer_name = "Retry Customer"
+        order = db.create_order(cart, cart.customer_phone, cart.customer_name)
+        with patch.object(app_module, "send_text", new=AsyncMock(side_effect=[False, True])) as send_mock:
+            self.client.patch(f"/api/orders/{order['order_id']}", json={"status": "accepted"})
+            failed = self.client.get(f"/api/orders/{order['order_id']}").json()
+            self.assertEqual(failed["acceptance_notification_status"], "failed")
+            retried = self.client.post(f"/api/orders/{order['order_id']}/notifications/retry", json={})
+
+        self.assertEqual(retried.status_code, 200)
+        self.assertEqual(retried.json()["status"], "accepted")
+        self.assertEqual(retried.json()["acceptance_notification_status"], "sent")
+        self.assertEqual(send_mock.await_count, 2)
+
+    def test_category_crud_and_safe_delete(self):
+        self.assertEqual(self.client.get("/api/categories").status_code, 401)
+        self.client.post("/api/admin/login", json={"password": "test-password-123"})
+        category = self.client.post("/api/categories", json={"name": "Sides"}).json()
+        product = self.client.post("/api/products", json={"name": "Test Side", "price": 55, "category": "Sides"}).json()
+        renamed = self.client.put(f"/api/categories/{category['id']}", json={"name": "Small Plates"})
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(next(row for row in db.list_products() if row["id"] == product["id"])["category"], "Small Plates")
+        self.assertEqual(self.client.delete(f"/api/categories/{category['id']}").status_code, 409)
+        self.client.delete(f"/api/products/{product['id']}?permanent=true")
+        self.assertEqual(self.client.delete(f"/api/categories/{category['id']}").status_code, 200)
 
 
 if __name__ == "__main__":

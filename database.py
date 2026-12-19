@@ -273,6 +273,32 @@ class Database:
         with self.connection() as db:
             return [self._product_dict(row) for row in db.execute(query)]
 
+    def list_categories(self):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("SELECT id, name FROM categories ORDER BY name COLLATE NOCASE")]
+
+    def save_category(self, payload, category_id=None):
+        name = str(payload.get("name", "")).strip()
+        if not name or len(name) > 80:
+            raise ValueError("Category name must contain 1-80 characters")
+        with self.connection() as db:
+            if category_id is None:
+                cursor = db.execute("INSERT INTO categories(name, created_at) VALUES (?, ?)", (name, utc_now()))
+                category_id = cursor.lastrowid
+            else:
+                cursor = db.execute("UPDATE categories SET name=? WHERE id=?", (name, int(category_id)))
+                if cursor.rowcount == 0:
+                    raise KeyError("Category not found")
+            return dict(db.execute("SELECT id, name FROM categories WHERE id=?", (category_id,)).fetchone())
+
+    def delete_category(self, category_id):
+        with self.connection() as db:
+            used = db.execute("SELECT 1 FROM products WHERE category_id=? LIMIT 1", (int(category_id),)).fetchone()
+            if used:
+                raise ValueError("Move or reassign products before deleting this category")
+            cursor = db.execute("DELETE FROM categories WHERE id=?", (int(category_id),))
+            return cursor.rowcount > 0
+
     @staticmethod
     def _product_dict(row):
         data = dict(row)
@@ -323,6 +349,11 @@ class Database:
             cursor = db.execute("UPDATE products SET archived=0, updated_at=? WHERE id=? AND archived=1", (utc_now(), product_id))
             return cursor.rowcount > 0
 
+    def delete_product(self, product_id):
+        with self.connection() as db:
+            cursor = db.execute("DELETE FROM products WHERE id=?", (int(product_id),))
+            return cursor.rowcount > 0
+
     def create_order(self, cart, customer_phone, customer_name=""):
         phone = normalize_phone(customer_phone)
         if not cart.items:
@@ -338,8 +369,10 @@ class Database:
             raise ValueError("Choose delivery or pickup before confirming")
         if not cart.address.strip() or not cart.address_validated:
             raise ValueError("A specific customer location or address is required")
-        if cart.delivery == "Delivery" and not re.search(r"धरान|\bdharan\b", cart.address, re.I):
-            raise ValueError("Delivery is currently available only within Dharan")
+        areas = self.get_business_setting("service_areas", ["Dharan"])
+        areas = [str(area).strip() for area in areas if str(area).strip()] if isinstance(areas, list) else ["Dharan"]
+        if cart.delivery == "Delivery" and not any(re.search(rf"(?<!\w){re.escape(area)}(?!\w)", cart.address, re.I) for area in areas):
+            raise ValueError(f"Delivery is currently available only within {', '.join(areas or ['Dharan'])}")
         now = utc_now()
         confirmation_key = getattr(cart, "confirmation_key", "")
         with self.connection() as db:
@@ -351,10 +384,11 @@ class Database:
                        (phone, customer_name, now, now))
             customer_id = db.execute("SELECT id FROM customers WHERE phone=?", (phone,)).fetchone()[0]
             cursor = db.execute("""
-                INSERT INTO orders(order_id, customer_id, customer_phone, customer_name, status, total, fulfillment, address,
+                                INSERT INTO orders(order_id, customer_id, customer_phone, customer_name, customer_chat_id, status, total, fulfillment, address,
                                    special_instructions, general_note, confirmation_key, created_at, updated_at)
-                VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?)
-            """, (customer_id, phone, customer_name, cart.delivery, cart.address,
+                                VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?)
+            """, (customer_id, phone, customer_name, getattr(cart, "customer_chat_id", ""),
+                cart.delivery, cart.address,
                   getattr(cart, "special_instructions", ""), getattr(cart, "general_note", ""),
                   confirmation_key or None, now, now))
             order_row_id = cursor.lastrowid
@@ -450,6 +484,10 @@ class Database:
             db.execute("DELETE FROM processed_webhook_events WHERE processed_at < datetime('now', '-7 days')")
             return cursor.rowcount == 1
 
+    def release_webhook(self, event_key):
+        with self.connection() as db:
+            db.execute("DELETE FROM processed_webhook_events WHERE event_key=?", (str(event_key),))
+
     def dashboard(self, date_from=None, date_to=None):
         clauses, params = [], []
         if date_from:
@@ -530,7 +568,7 @@ class Database:
         with self.connection() as db:
             return self._order_rows(db, where, params, query=query, status=status)
 
-    def update_status(self, order_id, status, rejection_reason=""):
+    def update_status(self, order_id, status, rejection_reason="", admin_identity="admin", return_change=False):
         allowed = {"pending", "accepted", "rejected", "preparing", "ready", "out_for_delivery", "delivered", "cancelled", "completed"}
         if status not in allowed:
             raise ValueError("Invalid order status")
@@ -543,9 +581,10 @@ class Database:
         with self.connection() as db:
             row = db.execute("SELECT id, status, customer_phone, customer_name FROM orders WHERE order_id=?", (order_id,)).fetchone()
             if not row:
-                return None
+                return (None, False) if return_change else None
             if row["status"] == status:
-                return self.get_order(order_id, db)
+                order = self.get_order(order_id, db)
+                return (order, False) if return_change else order
             updates = ["status=?, updated_at=?"]
             params = [status, now]
             if status in timestamp_columns:
@@ -554,10 +593,43 @@ class Database:
             if status == "rejected":
                 updates.append("rejection_reason=?")
                 params.append(str(rejection_reason or "").strip()[:500])
+                updates.append("rejected_by=?")
+                params.append(str(admin_identity or "admin")[:120])
+            if status == "accepted":
+                updates.append("accepted_by=?")
+                params.append(str(admin_identity or "admin")[:120])
             params.append(row["id"])
-            db.execute("UPDATE orders SET " + ", ".join(updates) + " WHERE id=?", params)
+            changed = db.execute("UPDATE orders SET " + ", ".join(updates) + " WHERE id=? AND status=?", [*params, row["status"]]).rowcount == 1
+            if not changed:
+                order = self.get_order(order_id, db)
+                return (order, False) if return_change else order
             db.execute("INSERT INTO order_status_history(order_id, old_status, new_status, changed_at) VALUES (?, ?, ?, ?)", (row["id"], row["status"], status, now))
-            return self.get_order(order_id, db)
+            order = self.get_order(order_id, db)
+            return (order, True) if return_change else order
+
+    def claim_order_notification(self, order_id, kind):
+        if kind not in {"acceptance", "rejection"}:
+            raise ValueError("Invalid order notification kind")
+        status_column = f"{kind}_notification_status"
+        attempts_column = f"{kind}_notification_attempts"
+        with self.connection() as db:
+            cursor = db.execute(
+                f"UPDATE orders SET {status_column}='sending', {attempts_column}={attempts_column}+1, updated_at=? "
+                f"WHERE order_id=? AND {status_column} IN ('', 'failed')",
+                (utc_now(), order_id),
+            )
+            return cursor.rowcount == 1
+
+    def finish_order_notification(self, order_id, kind, delivered, error=""):
+        if kind not in {"acceptance", "rejection"}:
+            raise ValueError("Invalid order notification kind")
+        status_column = f"{kind}_notification_status"
+        error_column = f"{kind}_notification_error"
+        with self.connection() as db:
+            db.execute(
+                f"UPDATE orders SET {status_column}=?, {error_column}=?, notification_sent=?, updated_at=? WHERE order_id=?",
+                ("sent" if delivered else "failed", "" if delivered else str(error)[:500], int(bool(delivered)), utc_now(), order_id),
+            )
 
     def list_customers(self, query=None):
         params = []
@@ -637,17 +709,10 @@ class Database:
 
 
 # Shared app repository. MongoDB is used whenever MONGODB_URI is configured.
-# SQLite remains available as a compatibility fallback and as the import source.
+# SQLite remains the local/default store and the Mongo import source.
 if os.getenv("MONGODB_URI", "").strip():
-    try:
-        from mongo_database import MongoDatabase
-        from mongodb_connection import MongoUnavailableError
+    from mongo_database import MongoDatabase
 
-        try:
-            db = MongoDatabase(DB_PATH)
-        except MongoUnavailableError:
-            db = Database()
-    except ImportError:
-        db = Database()
+    db = MongoDatabase(DB_PATH)
 else:
     db = Database()

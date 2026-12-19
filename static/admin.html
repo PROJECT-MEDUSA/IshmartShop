@@ -840,7 +840,7 @@
                     <button data-page="settings"><span class="nav-icon">⚙</span>Settings</button>
                 </nav>
                 <div class="side-bottom">
-                    <div class="connection"><span class="dot"></span>SQLite connected</div>
+                    <div class="connection" id="connectionState"><span class="dot"></span>Shop data</div>
                     <button id="logout" class="logout">Sign out</button>
                 </div>
             </aside>
@@ -950,7 +950,10 @@
                             <h2>Products & menu</h2>
                             <p>Changes here are used by the WhatsApp assistant immediately.</p>
                         </div>
-                        <button id="addProduct" class="btn">＋ Add product</button>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap">
+                            <button id="manageCategories" class="btn secondary">Manage categories</button>
+                            <button id="addProduct" class="btn">＋ Add product</button>
+                        </div>
                     </div>
                     <section class="panel">
                         <div class="toolbar">
@@ -1016,6 +1019,8 @@
             const $ = (selector, root = document) => root.querySelector(selector);
             const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
             const state = { page: "overview", products: [], orders: [], stats: null };
+            let refreshTimer = null;
+            let refreshBusy = false;
             const titles = {
                 overview: "Good business starts here",
                 orders: "Orders",
@@ -1037,32 +1042,220 @@
                     : "—";
 
             async function api(path, options = {}) {
-                const response = await fetch(path, {
-                    credentials: "same-origin",
-                    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-                    ...options,
-                });
+                let response;
+                try {
+                    response = await fetch(path, {
+                        credentials: "same-origin",
+                        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+                        ...options,
+                    });
+                } catch (error) {
+                    $("#connectionState").innerHTML = '<span class="dot" style="background:#b64b3c"></span>Unavailable';
+                    throw new Error("Could not reach the shop API. Check the connection and retry.");
+                }
                 if (response.status === 401) {
                     showLogin();
                     throw new Error("Please sign in again.");
                 }
                 const data = await response.json().catch(() => ({}));
                 if (!response.ok) throw new Error(data.detail || "Request failed");
+                $("#connectionState").innerHTML = '<span class="dot"></span>Shop data connected';
                 return data;
             }
             function showLogin() {
                 $("#appShell").classList.add("hidden");
                 $("#loginScreen").classList.remove("hidden");
+                if (refreshTimer) clearInterval(refreshTimer);
+                refreshTimer = null;
             }
             function showApp() {
                 $("#loginScreen").classList.add("hidden");
                 $("#appShell").classList.remove("hidden");
                 loadPage("overview");
+                if (refreshTimer) clearInterval(refreshTimer);
+                refreshTimer = setInterval(async () => {
+                    if (document.visibilityState !== "visible" || refreshBusy || $("#appShell").classList.contains("hidden")) return;
+                    refreshBusy = true;
+                    try { await loadPage(state.page); } finally { refreshBusy = false; }
+                }, 30000);
             }
             function toast(message) {
                 const root = $("#toastRoot");
                 root.innerHTML = `<div class="toast">${esc(message)}</div>`;
                 setTimeout(() => root.replaceChildren(), 2800);
+            }
+            function openModal(title, body, footer = '<button class="btn secondary" data-close>Close</button>') {
+                const root = $("#modalRoot");
+                root.innerHTML = `<div class="modal-backdrop" role="presentation"><section class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="modal-head"><h2>${esc(title)}</h2><button class="icon-button" type="button" data-close aria-label="Close dialog">×</button></div><div class="modal-body">${body}</div><div class="modal-foot">${footer}</div></section></div>`;
+                root.querySelector(".modal-backdrop").addEventListener("click", event => {
+                    if (event.target === event.currentTarget || event.target.closest("[data-close]")) closeModal();
+                });
+            }
+            function closeModal() {
+                $("#modalRoot").replaceChildren();
+            }
+            function showLoading(root) {
+                root.innerHTML = '<div class="empty" role="status">Loading…</div>';
+                root.setAttribute("aria-busy", "true");
+            }
+            function clearLoading(root) {
+                root.removeAttribute("aria-busy");
+            }
+            async function openOrder(orderId) {
+                openModal("Order details", '<div class="empty">Loading order…</div>');
+                try {
+                    const order = await api(`/api/orders/${encodeURIComponent(orderId)}`);
+                    const items = (order.items || []).map(item => {
+                        const custom = [...(item.selected_extras || []), ...(item.removed_ingredients || []), ...(item.preparation_preferences || []), ...(item.packaging_preferences || [])];
+                        return `<div class="detail-item"><div><strong>${esc(item.quantity)} × ${esc(item.name || item.product_name)}</strong>${custom.length ? `<div class="subtle">${esc(custom.join(", "))}</div>` : ""}${item.special_instructions ? `<div class="subtle">${esc(item.special_instructions)}</div>` : ""}</div><strong>${money(item.line_total)}</strong></div>`;
+                    }).join("");
+                    const history = (order.status_history || []).map(row => `<div class="subtle">${esc(row.new_status)} · ${dateTime(row.changed_at)}</div>`).join("");
+                    const notificationKind = order.status === "accepted" ? "acceptance" : order.status === "rejected" ? "rejection" : "";
+                    const notificationStatus = notificationKind ? order[`${notificationKind}_notification_status`] : "";
+                    const body = `<div class="detail-grid"><div><div class="detail-label">Order</div><div class="detail-value">${esc(order.order_id)}</div></div><div><div class="detail-label">Status</div><div class="detail-value"><span class="badge ${esc(order.status)}">${esc(order.status)}</span></div></div><div><div class="detail-label">Customer</div><div class="detail-value">${esc(order.customer_name || "Customer")}</div></div><div><div class="detail-label">WhatsApp</div><div class="detail-value">${esc(order.customer_phone || "—")}</div></div><div><div class="detail-label">Fulfillment</div><div class="detail-value">${esc(order.fulfillment || "—")}</div></div><div><div class="detail-label">Created</div><div class="detail-value">${dateTime(order.created_at)}</div></div><div><div class="detail-label">Address</div><div class="detail-value">${esc(order.address || "—")}</div></div><div><div class="detail-label">Total</div><div class="detail-value">${money(order.total)}</div></div></div><div class="detail-block"><div class="detail-label">Items and customizations</div><div class="detail-items">${items || '<div class="empty">No item details available.</div>'}</div></div>${order.rejection_reason ? `<div class="detail-block"><div class="detail-label">Rejection reason</div><div class="detail-value">${esc(order.rejection_reason)}</div></div>` : ""}${order.accepted_by ? `<div class="detail-block"><div class="detail-label">Accepted by</div><div class="detail-value">${esc(order.accepted_by)}</div></div>` : ""}${order.rejected_by ? `<div class="detail-block"><div class="detail-label">Rejected by</div><div class="detail-value">${esc(order.rejected_by)}</div></div>` : ""}${notificationKind ? `<div class="detail-block"><div class="detail-label">Customer notification</div><div class="detail-value">${esc(notificationStatus || "not sent")}${order[`${notificationKind}_notification_error`] ? ` · ${esc(order[`${notificationKind}_notification_error`])}` : ""}</div>${notificationStatus === "failed" ? '<button class="btn secondary" id="retryOrderNotification">Retry notification</button>' : ""}</div>` : ""}${order.special_instructions ? `<div class="detail-block"><div class="detail-label">Special instructions</div><div class="detail-value">${esc(order.special_instructions)}</div></div>` : ""}${order.general_note ? `<div class="detail-block"><div class="detail-label">Customer note</div><div class="detail-value">${esc(order.general_note)}</div></div>` : ""}${history ? `<div class="detail-block"><div class="detail-label">Status history</div>${history}</div>` : ""}${order.status !== "rejected" ? '<div class="detail-block"><label class="detail-label" for="nextOrderStatus">Update status</label><div style="display:flex;gap:8px"><select id="nextOrderStatus"><option>preparing</option><option>ready</option><option>out_for_delivery</option><option>delivered</option><option>completed</option><option>cancelled</option></select><button class="btn secondary" id="saveOrderStatus">Update</button></div></div>' : ""}`;
+                    const actions = order.status === "pending" ? '<button class="btn secondary" data-close>Close</button><button class="btn danger" id="rejectOrder">Reject</button><button class="btn" id="acceptOrder">Accept</button>' : '<button class="btn secondary" data-close>Close</button>';
+                    openModal(`Order ${order.order_id}`, body, actions);
+                    $("#acceptOrder")?.addEventListener("click", () => setOrderStatus(order.order_id, "accepted"));
+                    $("#rejectOrder")?.addEventListener("click", () => rejectOrder(order.order_id));
+                    $("#saveOrderStatus")?.addEventListener("click", () => setOrderStatus(order.order_id, $("#nextOrderStatus").value));
+                    $("#retryOrderNotification")?.addEventListener("click", async event => {
+                        event.currentTarget.disabled = true;
+                        try {
+                            await api(`/api/orders/${encodeURIComponent(order.order_id)}/notifications/retry`, { method: "POST", body: "{}" });
+                            toast("Notification retry finished");
+                            await openOrder(order.order_id);
+                        } catch (error) {
+                            toast(error.message);
+                            event.currentTarget.disabled = false;
+                        }
+                    });
+                } catch (error) {
+                    toast(error.message);
+                    closeModal();
+                }
+            }
+            async function setOrderStatus(orderId, status, rejectionReason = "") {
+                try {
+                    await api(`/api/orders/${encodeURIComponent(orderId)}`, {
+                        method: "PATCH",
+                        body: JSON.stringify({ status, rejection_reason: rejectionReason }),
+                    });
+                    closeModal();
+                    toast(`Order ${status}`);
+                    await loadPage(state.page);
+                } catch (error) {
+                    toast(error.message);
+                }
+            }
+            function rejectOrder(orderId) {
+                const body = '<div class="field"><label for="rejectionReason">Reason for rejection</label><textarea id="rejectionReason" rows="4" maxlength="500" required></textarea><div id="rejectionError" class="error" role="alert"></div></div>';
+                openModal("Reject order", body, '<button class="btn secondary" data-close>Cancel</button><button class="btn danger" id="confirmReject">Reject order</button>');
+                $("#confirmReject").addEventListener("click", () => {
+                    const reason = $("#rejectionReason").value.trim();
+                    if (!reason) {
+                        $("#rejectionError").textContent = "Enter a rejection reason.";
+                        return;
+                    }
+                    setOrderStatus(orderId, "rejected", reason);
+                });
+            }
+            async function editProduct(productId = null) {
+                try {
+                    const categories = await api("/api/categories");
+                    const product = productId ? state.products.find(row => row.id === productId) || (await api(`/api/products?archived=true`)).find(row => row.id === productId) : null;
+                    if (productId && !product) throw new Error("Product not found");
+                    const body = `<form id="productForm"><div class="form-grid"><div class="field"><label for="productName">Name</label><input id="productName" name="name" maxlength="120" value="${esc(product?.name || "")}" required></div><div class="field"><label for="productPrice">Price (NPR)</label><input id="productPrice" name="price" type="number" min="0" step="1" value="${esc(product?.price ?? "")}" required></div><div class="field wide"><label for="productDescription">Description</label><textarea id="productDescription" name="description" rows="3" maxlength="1000">${esc(product?.description || "")}</textarea></div><div class="field"><label for="productCategory">Category</label><input id="productCategory" name="category" list="categoryOptions" value="${esc(product?.category || "Uncategorized")}" maxlength="80"><datalist id="categoryOptions">${categories.map(category => `<option value="${esc(category.name)}"></option>`).join("")}</datalist></div><div class="field"><label for="productAliases">Search aliases</label><input id="productAliases" name="aliases" value="${esc((product?.aliases || []).join(", "))}"></div><div class="field wide"><label><input name="available" type="checkbox" ${product?.available !== false ? "checked" : ""}> Available for ordering</label></div><div id="productError" class="error wide" role="alert"></div></div></form>`;
+                    openModal(productId ? "Edit product" : "Add product", body, '<button class="btn secondary" data-close>Cancel</button><button class="btn" id="saveProduct">Save product</button>');
+                    $("#saveProduct").addEventListener("click", async event => {
+                        const form = $("#productForm");
+                        const payload = Object.fromEntries(new FormData(form));
+                        payload.price = Number(payload.price);
+                        payload.available = form.elements.available.checked;
+                        payload.aliases = String(payload.aliases || "").split(",").map(item => item.trim()).filter(Boolean);
+                        if (!payload.name.trim() || !Number.isInteger(payload.price) || payload.price < 0) {
+                            $("#productError").textContent = "Enter a product name and a whole-number price of zero or more.";
+                            return;
+                        }
+                        event.currentTarget.disabled = true;
+                        try {
+                            await api(productId ? `/api/products/${productId}` : "/api/products", { method: productId ? "PUT" : "POST", body: JSON.stringify(payload) });
+                            closeModal();
+                            toast("Product saved");
+                            await loadProducts();
+                        } catch (error) {
+                            $("#productError").textContent = error.message;
+                            event.currentTarget.disabled = false;
+                        }
+                    });
+                } catch (error) {
+                    toast(error.message);
+                }
+            }
+            async function archiveProduct(productId) {
+                if (!window.confirm("Archive this product? It will remain in past order history and can be restored.")) return;
+                try {
+                    await api(`/api/products/${productId}`, { method: "DELETE" });
+                    toast("Product archived");
+                    await loadProducts();
+                } catch (error) { toast(error.message); }
+            }
+            async function restoreProduct(productId) {
+                try {
+                    await api(`/api/products/${productId}/restore`, { method: "POST", body: "{}" });
+                    toast("Product restored");
+                    await loadProducts();
+                } catch (error) { toast(error.message); }
+            }
+            async function deleteProduct(productId) {
+                if (!window.confirm("Permanently delete this product from the menu? Past order records will be retained.")) return;
+                try {
+                    await api(`/api/products/${productId}?permanent=true`, { method: "DELETE" });
+                    toast("Product deleted");
+                    await loadProducts();
+                } catch (error) { toast(error.message); }
+            }
+            async function openCustomer(customerId) {
+                try {
+                    const detail = await api(`/api/customers/${customerId}`);
+                    const customer = detail.customer;
+                    const orders = (detail.orders || []).map(order => `<div class="detail-item"><span>${esc(order.order_id)} · ${esc(order.status)}</span><strong>${money(order.total)}</strong></div>`).join("");
+                    const body = `<div class="detail-grid"><div><div class="detail-label">Customer</div><div class="detail-value">${esc(customer.name || "Customer")}</div></div><div><div class="detail-label">WhatsApp</div><div class="detail-value">${esc(customer.phone || "—")}</div></div></div><div class="detail-block"><div class="detail-label">Orders</div><div class="detail-items">${orders || '<div class="empty">No orders yet.</div>'}</div></div>`;
+                    openModal("Customer details", body);
+                } catch (error) { toast(error.message); }
+            }
+            async function openCategories() {
+                try {
+                    const categories = await api("/api/categories");
+                    const rows = categories.map(category => `<div class="detail-item"><strong>${esc(category.name)}</strong><span><button class="btn secondary" data-edit-category="${category.id}">Edit</button> <button class="btn secondary" data-delete-category="${category.id}">Delete</button></span></div>`).join("");
+                    const body = `<div id="categoryRows">${rows || '<div class="empty">No categories yet.</div>'}</div><button class="btn secondary" id="newCategory">＋ Add category</button>`;
+                    openModal("Manage categories", body);
+                    $("#newCategory").addEventListener("click", () => editCategory());
+                    $$('[data-edit-category]').forEach(button => button.addEventListener("click", () => editCategory(Number(button.dataset.editCategory), categories.find(row => row.id === Number(button.dataset.editCategory))?.name)));
+                    $$('[data-delete-category]').forEach(button => button.addEventListener("click", async () => {
+                        const category = categories.find(row => row.id === Number(button.dataset.deleteCategory));
+                        if (!category || !window.confirm(`Delete category “${category.name}”? Products must be reassigned first.`)) return;
+                        try {
+                            await api(`/api/categories/${category.id}`, { method: "DELETE" });
+                            toast("Category deleted");
+                            await openCategories();
+                        } catch (error) { toast(error.message); }
+                    }));
+                } catch (error) { toast(error.message); }
+            }
+            function editCategory(categoryId = null, name = "") {
+                const body = `<div class="field"><label for="categoryName">Category name</label><input id="categoryName" maxlength="80" value="${esc(name)}" required><div id="categoryError" class="error" role="alert"></div></div>`;
+                openModal(categoryId ? "Edit category" : "Add category", body, '<button class="btn secondary" data-close>Cancel</button><button class="btn" id="saveCategory">Save category</button>');
+                $("#saveCategory").addEventListener("click", async event => {
+                    const categoryName = $("#categoryName").value.trim();
+                    if (!categoryName) { $("#categoryError").textContent = "Enter a category name."; return; }
+                    event.currentTarget.disabled = true;
+                    try {
+                        await api(categoryId ? `/api/categories/${categoryId}` : "/api/categories", { method: categoryId ? "PUT" : "POST", body: JSON.stringify({ name: categoryName }) });
+                        toast("Category saved");
+                        await openCategories();
+                        await loadProducts();
+                    } catch (error) { $("#categoryError").textContent = error.message; event.currentTarget.disabled = false; }
+                });
             }
             function setPage(name) {
                 state.page = name;
@@ -1088,8 +1281,18 @@
                     if (name === "orders") await loadOrders();
                     if (name === "products") await loadProducts();
                     if (name === "customers") await loadCustomers();
-                    if (name === "settings") await loadSettings();
+                    if (name === "settings") {
+                        await loadSettings();
+                        await loadCustomizations();
+                    }
                 } catch (error) {
+                    const roots = { orders: "#ordersTable", products: "#productsTable", customers: "#customersTable", settings: "#settingsError" };
+                    const root = roots[name] ? $(roots[name]) : null;
+                    if (root) {
+                        clearLoading(root);
+                        if (name !== "settings") root.innerHTML = `<div class="empty">${esc(error.message)}</div>`;
+                        else root.textContent = error.message;
+                    }
                     toast(error.message);
                 }
             }
@@ -1105,6 +1308,7 @@
                     .map(area => area.trim())
                     .filter(Boolean);
                 try {
+                    $("#saveSettings").disabled = true;
                     const settings = await api("/api/business-settings", {
                         method: "PUT",
                         body: JSON.stringify({ service_areas: serviceAreas }),
@@ -1113,16 +1317,21 @@
                     toast("Business settings saved");
                 } catch (error) {
                     $("#settingsError").textContent = error.message;
+                } finally {
+                    $("#saveSettings").disabled = false;
                 }
             }
             async function loadDashboard() {
                 const stats = await api(`/api/dashboard${rangeParams()}`);
                 state.stats = stats;
+                const counts = Object.fromEntries((stats.statuses || []).map(row => [row.status, Number(row.count || 0)]));
                 const values = [
                     ["Revenue", money(stats.revenue), "Completed orders"],
                     ["Orders", stats.orders, "In selected period"],
                     ["Completed", stats.completed, "Ready and handed over"],
                     ["Pending", stats.pending, "Needs attention"],
+                    ["Accepted", counts.accepted || 0, "Awaiting fulfillment"],
+                    ["Rejected", counts.rejected || 0, "In selected period"],
                     ["Customers", stats.customers, "All-time customers"],
                 ];
                 $("#metrics").innerHTML = values
@@ -1214,6 +1423,7 @@
                 );
             }
             async function loadOrders() {
+                showLoading($("#ordersTable"));
                 const params = new URLSearchParams();
                 if ($("#orderSearch").value) params.set("q", $("#orderSearch").value);
                 if ($("#orderStatus").value) params.set("status", $("#orderStatus").value);
@@ -1222,8 +1432,10 @@
                 const rows = await api(`/api/orders?${params}`);
                 state.orders = rows;
                 renderOrdersTable($("#ordersTable"), rows);
+                clearLoading($("#ordersTable"));
             }
             async function loadProducts() {
+                showLoading($("#productsTable"));
                 const archived = $("#showArchived").checked;
                 const products = await api(`/api/products${archived ? "?archived=true" : ""}`);
                 state.products = products;
@@ -1232,7 +1444,7 @@
                     `${p.name} ${p.category} ${p.description}`.toLowerCase().includes(term),
                 );
                 $("#productsTable").innerHTML = shown.length
-                    ? `<table><thead><tr><th>Product</th><th>Category</th><th>Price</th><th>Availability</th><th>Tag</th><th></th></tr></thead><tbody>${shown.map(p => `<tr><td><strong>${esc(p.name)}</strong><div class="subtle">${esc(p.description || "")}</div></td><td>${esc(p.category || "—")}</td><td><strong>${money(p.price)}</strong></td><td>${p.archived ? "Archived" : p.available ? "Available" : "Unavailable"}</td><td>${p.is_test_data ? '<span class="badge pending">Test data</span>' : ""}</td><td><button class="btn secondary" data-edit-product="${p.id}" data-restore="${p.archived}">${p.archived ? "Restore" : "Edit"}</button> <button class="btn secondary" data-archive-product="${p.id}">${p.archived ? "" : "Archive"}</button></td></tr>`).join("")}</tbody></table>`
+                    ? `<table><thead><tr><th>Product</th><th>Category</th><th>Price</th><th>Availability</th><th>Tag</th><th></th></tr></thead><tbody>${shown.map(p => `<tr><td><strong>${esc(p.name)}</strong><div class="subtle">${esc(p.description || "")}</div></td><td>${esc(p.category || "—")}</td><td><strong>${money(p.price)}</strong></td><td>${p.archived ? "Archived" : p.available ? "Available" : "Unavailable"}</td><td>${p.is_test_data ? '<span class="badge pending">Test data</span>' : ""}</td><td><button class="btn secondary" data-edit-product="${p.id}" data-restore="${p.archived}">${p.archived ? "Restore" : "Edit"}</button> <button class="btn secondary" data-archive-product="${p.id}">${p.archived ? "" : "Archive"}</button> <button class="btn secondary" data-delete-product="${p.id}">Delete</button></td></tr>`).join("")}</tbody></table>`
                     : '<div class="empty">No products found.</div>';
                 $$("[data-edit-product]").forEach(button =>
                     button.addEventListener("click", () =>
@@ -1244,8 +1456,13 @@
                 $$("[data-archive-product]").forEach(button =>
                     button.addEventListener("click", () => archiveProduct(Number(button.dataset.archiveProduct))),
                 );
+                $$ ("[data-delete-product]").forEach(button =>
+                    button.addEventListener("click", () => deleteProduct(Number(button.dataset.deleteProduct))),
+                );
+                clearLoading($("#productsTable"));
             }
             async function loadCustomers() {
+                showLoading($("#customersTable"));
                 const params = new URLSearchParams();
                 if ($("#customerSearch").value) params.set("q", $("#customerSearch").value);
                 const rows = await api(`/api/customers?${params}`);
@@ -1255,13 +1472,99 @@
                 $$("[data-customer]").forEach(row =>
                     row.addEventListener("click", () => openCustomer(row.dataset.customer)),
                 );
+                clearLoading($("#customersTable"));
             }
             async function loadCustomizations() {
+                showLoading($("#customizationsTable"));
                 const rows = await api("/api/customizations");
                 const root = $("#customizationsTable");
                 root.innerHTML = rows.length
                     ? `<table><thead><tr><th>Name</th><th>Category</th><th>Price</th><th>Available</th></tr></thead><tbody>${rows.map(row => `<tr><td><strong>${esc(row.name)}</strong></td><td>${esc(row.category)}</td><td>${row.price == null ? '<span class="subtle">Not configured</span>' : money(row.price)}</td><td>${row.available ? "Yes" : "No"}</td></tr>`).join("")}</tbody></table>`
                     : '<div class="empty">No customizations configured.</div>';
+                clearLoading($("#customizationsTable"));
+            }
+
+            function editCustomization() {
+                const body = `<form id="customizationForm"><div class="form-grid"><div class="field"><label>Name</label><input name="name" required placeholder="Extra cheese"></div><div class="field"><label>Category</label><select name="category"><option>extra</option><option>removal</option><option>preparation</option><option>spice</option><option>packaging</option><option>instruction</option></select></div><div class="field"><label>Price (NPR, blank if uncertain)</label><input name="price" type="number" min="0" step="1"></div><div class="field"><label><input name="available" type="checkbox" checked> Available</label></div></div><div id="customizationError" class="error"></div></form>`;
+                openModal(
+                    "Add customization",
+                    body,
+                    '<button class="btn secondary" data-close>Cancel</button><button class="btn" id="saveCustomization">Save</button>',
+                );
+                $("#saveCustomization").addEventListener("click", async () => {
+                    const form = $("#customizationForm");
+                    const data = Object.fromEntries(new FormData(form));
+                    data.available = form.elements.available.checked;
+                    data.price = data.price === "" ? null : Number(data.price);
+                    try {
+                        await api("/api/customizations", { method: "POST", body: JSON.stringify(data) });
+                        closeModal();
+                        toast("Customization saved");
+                        loadCustomizations();
+                    } catch (error) {
+                        $("#customizationError").textContent = error.message;
+                    }
+                });
+            }
+            (async () => {
+                try {
+                    const session = await api("/api/admin/session");
+                    if (session.authenticated) showApp();
+                    else {
+                        showLogin();
+                        if (!session.configured)
+                            $("#loginError").textContent =
+                                "Admin login is not configured. Set ADMIN_PASSWORD_HASH and ADMIN_SESSION_SECRET in .env.";
+                    }
+                } catch {
+                    showLogin();
+                }
+            })();
+            $$(".nav button").forEach(button => button.addEventListener("click", () => setPage(button.dataset.page)));
+            $$("[data-goto]").forEach(button => button.addEventListener("click", () => setPage(button.dataset.goto)));
+            $("#dateRange").addEventListener("change", () => loadDashboard());
+            $("#quickAdd").addEventListener("click", () => {
+                loadProducts().then(() => editProduct());
+            });
+            $("#addProduct").addEventListener("click", () => editProduct());
+            $("#productSearch").addEventListener("input", () => loadProducts());
+            $("#showArchived").addEventListener("change", () => loadProducts());
+            $("#orderSearch").addEventListener("input", () => loadOrders());
+            $("#orderStatus").addEventListener("change", () => loadOrders());
+            $("#orderFrom").addEventListener("change", () => loadOrders());
+            $("#orderTo").addEventListener("change", () => loadOrders());
+            $("#customerSearch").addEventListener("input", () => loadCustomers());
+            $("#saveSettings").addEventListener("click", saveSettings);
+            $("#loginForm").addEventListener("submit", async event => {
+                event.preventDefault();
+                $("#loginError").textContent = "";
+                const button = $("button[type=submit]", event.currentTarget);
+                button.disabled = true;
+                try {
+                    await api("/api/admin/login", {
+                        method: "POST",
+                        body: JSON.stringify({ password: $("#password").value }),
+                    });
+                    $("#password").value = "";
+                    showApp();
+                } catch (error) {
+                    $("#loginError").textContent = error.message;
+                } finally {
+                    button.disabled = false;
+                }
+            });
+            $("#logout").addEventListener("click", async () => {
+                try {
+                    await api("/api/admin/logout", { method: "POST", body: "{}" });
+                } finally {
+                    showLogin();
+                }
+            });
+            $("#addCustomization").addEventListener("click", editCustomization);
+            $("#manageCategories").addEventListener("click", openCategories);
+        </script>
+    </body>
+</html>
             }
 
             function editCustomization() {

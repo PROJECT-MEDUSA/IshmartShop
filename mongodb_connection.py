@@ -52,7 +52,15 @@ def ensure_indexes(database: Database):
     database["products"].create_index([("archived", 1), ("available", 1), ("category", 1)])
     database["customers"].create_index("phone", unique=True)
     database["orders"].create_index("order_id", unique=True)
-    database["orders"].create_index("confirmation_key", unique=True, sparse=True)
+    orders = database["orders"]
+    for index_name, index in orders.index_information().items():
+        if index.get("key") == [("confirmation_key", 1)] and index.get("unique") and not index.get("partialFilterExpression"):
+            orders.drop_index(index_name)
+    orders.create_index(
+        "confirmation_key",
+        unique=True,
+        partialFilterExpression={"confirmation_key": {"$type": "string"}},
+    )
     database["orders"].create_index([("created_at", -1), ("status", 1)])
     database["orders"].create_index("customer_id")
     database["order_items"].create_index("order_id")

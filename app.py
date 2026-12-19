@@ -221,7 +221,7 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
                 await send_text(chat_id, f"Order {order_id} is already {order.get('status')}.")
                 return
 
-            await apply_order_status(order_id, action, reason)
+            await _apply_order_status(order_id, action, reason, "shop_owner")
             await send_text(chat_id, f"Order {order_id} {'accepted' if action == 'accepted' else 'rejected'}.")
             return
 
@@ -257,6 +257,7 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
             f"{chat_id}:{cart.summary(database=db, include_customer=True)}".encode("utf-8")
         ).hexdigest()
         try:
+            cart.customer_chat_id = chat_id
             order = db.create_order(cart, cart.customer_phone, cart.customer_name)
         except (ValueError, sqlite3.IntegrityError) as exc:
             answer = f"Order confirm garna sakiyena: {exc}. Details milayera feri try garnuhos."
@@ -315,7 +316,7 @@ async def admin_session(request: Request):
 @app.get("/api/business-settings")
 async def business_settings_api(request: Request):
     require_admin(request)
-    return {"service_areas": ["Dharan"]}
+    return {"service_areas": db.get_business_setting("service_areas", ["Dharan"])}
 
 
 @app.put("/api/business-settings")
@@ -326,8 +327,6 @@ async def update_business_settings_api(request: Request):
     if not isinstance(areas, list) or not areas or any(not isinstance(area, str) or not area.strip() for area in areas):
         raise HTTPException(status_code=400, detail="Provide at least one non-empty service area")
     areas = list(dict.fromkeys(area.strip() for area in areas))
-    if [area.casefold() for area in areas] != ["dharan"]:
-        raise HTTPException(status_code=400, detail="Delivery is currently limited to Dharan")
     if len(areas) > 20 or any(len(area) > 80 for area in areas):
         raise HTTPException(status_code=400, detail="Service areas must be 1-20 names, each up to 80 characters")
     db.set_business_setting("service_areas", areas)
@@ -398,7 +397,9 @@ async def update_order_api(order_id: str, request: Request):
     payload = await request.json()
     status = str(payload.get("status", ""))
     rejection_reason = str(payload.get("rejection_reason", ""))
-    return await apply_order_status(order_id, status, rejection_reason)
+    if status == "rejected" and not rejection_reason.strip():
+        raise HTTPException(status_code=400, detail="A rejection reason is required")
+    return await _apply_order_status(order_id, status, rejection_reason, "admin")
 
 
 @app.get("/api/customers")
@@ -445,8 +446,12 @@ async def update_product_api(product_id: int, request: Request):
 
 
 @app.delete("/api/products/{product_id}")
-async def archive_product_api(product_id: int, request: Request):
+async def archive_product_api(product_id: int, request: Request, permanent: bool = False):
     require_admin(request)
+    if permanent:
+        if not db.delete_product(product_id):
+            raise HTTPException(status_code=404, detail="Product not found")
+        return {"deleted": True}
     if not db.archive_product(product_id):
         raise HTTPException(status_code=404, detail="Product not found")
     return {"archived": True}
@@ -458,6 +463,56 @@ async def restore_product_api(product_id: int, request: Request):
     if not db.restore_product(product_id):
         raise HTTPException(status_code=404, detail="Archived product not found")
     return {"restored": True}
+
+
+@app.get("/api/categories")
+async def categories_api(request: Request):
+    require_admin(request)
+    return db.list_categories()
+
+
+@app.post("/api/categories")
+async def create_category_api(request: Request):
+    require_admin(request)
+    try:
+        return db.save_category(await request.json())
+    except (ValueError, sqlite3.IntegrityError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/categories/{category_id}")
+async def update_category_api(category_id: int, request: Request):
+    require_admin(request)
+    try:
+        return db.save_category(await request.json(), category_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Category not found") from exc
+    except (ValueError, sqlite3.IntegrityError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/categories/{category_id}")
+async def delete_category_api(category_id: int, request: Request):
+    require_admin(request)
+    try:
+        if not db.delete_category(category_id):
+            raise HTTPException(status_code=404, detail="Category not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"deleted": True}
+
+
+@app.post("/api/orders/{order_id}/notifications/retry")
+async def retry_order_notification_api(order_id: str, request: Request):
+    require_admin(request)
+    order = db.get_order(order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    kind = "acceptance" if order.get("status") == "accepted" else "rejection" if order.get("status") == "rejected" else ""
+    if not kind:
+        raise HTTPException(status_code=409, detail="Only accepted or rejected orders have customer notifications")
+    await _deliver_order_notification(order, kind)
+    return db.get_order(order_id)
 
 
 @app.get("/api/customizations")
@@ -494,6 +549,14 @@ async def delete_customization_api(option_id: int, request: Request):
     if not db.delete_customization(option_id):
         raise HTTPException(status_code=404, detail="Customization not found")
     return {"deleted": True}
+
+
+async def process_webhook_event(event_id: str, chat_id: str, text: str, customer_name: str):
+    try:
+        await handle(chat_id, text, customer_name)
+    except Exception:
+        db.release_webhook(event_id)
+        raise
 
 
 @app.post("/waha")
@@ -539,7 +602,7 @@ async def waha(req: Request, bg: BackgroundTasks):
         if not db.claim_webhook(str(event_id)):
             return {"ok": True}
 
-    bg.add_task(handle, chat_id, text, customer_name)
+    bg.add_task(process_webhook_event, str(event_id), chat_id, text, customer_name)
     return {"ok": True}
 
 
@@ -678,6 +741,70 @@ async def resolved_owner_identity(chat_id: str):
 
 def owner_help() -> str:
     return "Owner commands: 1 or accept [order id]; 2 or reject [order id] [reason]; /owner unpair."
+
+
+async def _deliver_order_notification(order, kind):
+    order_id = order["order_id"]
+    if not db.claim_order_notification(order_id, kind):
+        return False
+    chat_id = str(order.get("customer_chat_id") or "").strip()
+    if not chat_id.endswith(("@c.us", "@lid")):
+        phone = normalize_nepal_phone(order.get("customer_phone", ""))
+        chat_id = f"{phone}@c.us" if phone else ""
+    if kind == "acceptance":
+        message = "Namaste! Your order has been accepted by IshmartShop. Our shopkeeper will call you shortly to confirm the details. Thank you for ordering with us!"
+    else:
+        rejection_reason = str(order.get("rejection_reason", "")).strip()
+        message = (
+            "Namaste! Sorry, we cannot process your IshmartShop order. "
+            f"Reason: {rejection_reason}. We apologize for the inconvenience."
+        )
+    if not chat_id:
+        db.finish_order_notification(order_id, kind, False, "Customer WhatsApp destination is unavailable")
+        return False
+    try:
+        sent = await send_text(chat_id, message)
+    except Exception as exc:
+        sent = False
+        error = str(exc)
+    else:
+        error = "WAHA did not confirm delivery"
+    db.finish_order_notification(order_id, kind, bool(sent), "" if sent else error)
+    return bool(sent)
+
+
+async def _apply_order_status(order_id, status, rejection_reason="", admin_identity="admin"):
+    try:
+        order, changed = db.update_status(
+            order_id, status, rejection_reason, admin_identity=admin_identity, return_change=True
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if not changed:
+        return order
+    if status == "accepted":
+        await _deliver_order_notification(order, "acceptance")
+    elif status == "rejected":
+        await _deliver_order_notification(order, "rejection")
+    else:
+        messages = {
+            "preparing": "Hajur ko order prepare gariraheko cha.",
+            "ready": "Hajur ko order tayari bhayo.",
+            "out_for_delivery": "Hajur ko order delivery ma pathaiyo.",
+            "delivered": "Hajur ko order delivered bhayo. Dhanyabad!",
+            "completed": "Hajur ko order delivered bhayo. Dhanyabad!",
+            "cancelled": "Hajur ko order cancel bhayo.",
+        }
+        if status in messages:
+            chat_id = str(order.get("customer_chat_id") or "").strip()
+            if not chat_id.endswith(("@c.us", "@lid")):
+                phone = normalize_nepal_phone(order.get("customer_phone", ""))
+                chat_id = f"{phone}@c.us" if phone else ""
+            if chat_id:
+                await send_text(chat_id, f"{messages[status]}\nOrder ID: {order_id}")
+    return db.get_order(order_id)
 
 
 def require_admin(request: Request):
