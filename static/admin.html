@@ -1,88 +1,6 @@
 <!doctype html>
 <html lang="en">
     <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <meta name="color-scheme" content="light" />
-        <title>IshmartShop | Admin</title>
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-        <link
-            href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap"
-            rel="stylesheet"
-        />
-        <style>
-            :root {
-                color-scheme: light;
-                --paper: #f7f6f2;
-                --surface: #fffefa;
-                --ink: #242821;
-                --muted: #85877f;
-                --line: #e9e7df;
-                --green: #355847;
-                --green-soft: #edf3ee;
-                --clay: #bd6849;
-                --clay-soft: #fbefea;
-                --gold: #a58239;
-                --shadow: 0 16px 42px rgba(37, 42, 33, 0.09);
-                --sans: "DM Sans", "Segoe UI", sans-serif;
-                --display: "Manrope", "Segoe UI", sans-serif;
-            }
-            * {
-                box-sizing: border-box;
-            }
-            body {
-                margin: 0;
-                background: var(--paper);
-                color: var(--ink);
-                font: 14px/1.45 var(--sans);
-            }
-            button,
-            input,
-            select,
-            textarea {
-                font: inherit;
-            }
-            button {
-                cursor: pointer;
-            }
-            .hidden {
-                display: none !important;
-            }
-            .login-screen {
-                min-height: 100vh;
-                display: grid;
-                place-items: center;
-                padding: 24px;
-                background: radial-gradient(ellipse at 80% 10%, #efe9dd 0, transparent 38%), var(--paper);
-            }
-            .login-panel {
-                width: min(420px, 100%);
-                background: var(--surface);
-                border: 1px solid var(--line);
-                padding: 38px;
-                box-shadow: var(--shadow);
-            }
-            .brand-mark {
-                width: 40px;
-                height: 40px;
-                display: grid;
-                place-items: center;
-                background: var(--green);
-                color: white;
-                font-family: var(--display);
-                font-weight: 800;
-                border-radius: 12px 12px 12px 3px;
-            }
-            .login-panel h1 {
-                font: 700 25px/1.2 var(--display);
-                margin: 26px 0 8px;
-            }
-            .subtle {
-                color: var(--muted);
-            }
-            .field {
-                display: grid;
                 gap: 7px;
                 margin: 18px 0;
             }
@@ -1106,7 +1024,7 @@
                 try {
                     const order = await api(`/api/orders/${encodeURIComponent(orderId)}`);
                     const items = (order.items || []).map(item => {
-                        const custom = [...(item.selected_extras || []), ...(item.removed_ingredients || []), ...(item.preparation_preferences || []), ...(item.packaging_preferences || [])];
+                        const custom = [...(item.selected_extras || []), ...(item.removed_ingredients || []), ...(item.preparation_preferences || []), ...(item.packaging_preferences || []), ...(item.customization_charge ? [`Paid add-ons: ${money(item.customization_charge)} each`] : [])];
                         return `<div class="detail-item"><div><strong>${esc(item.quantity)} × ${esc(item.name || item.product_name)}</strong>${custom.length ? `<div class="subtle">${esc(custom.join(", "))}</div>` : ""}${item.special_instructions ? `<div class="subtle">${esc(item.special_instructions)}</div>` : ""}</div><strong>${money(item.line_total)}</strong></div>`;
                     }).join("");
                     const history = (order.status_history || []).map(row => `<div class="subtle">${esc(row.new_status)} · ${dateTime(row.changed_at)}</div>`).join("");
@@ -1114,7 +1032,8 @@
                     const notificationStatus = notificationKind ? order[`${notificationKind}_notification_status`] : "";
                     const body = `<div class="detail-grid"><div><div class="detail-label">Order</div><div class="detail-value">${esc(order.order_id)}</div></div><div><div class="detail-label">Status</div><div class="detail-value"><span class="badge ${esc(order.status)}">${esc(order.status)}</span></div></div><div><div class="detail-label">Customer</div><div class="detail-value">${esc(order.customer_name || "Customer")}</div></div><div><div class="detail-label">WhatsApp</div><div class="detail-value">${esc(order.customer_phone || "—")}</div></div><div><div class="detail-label">Fulfillment</div><div class="detail-value">${esc(order.fulfillment || "—")}</div></div><div><div class="detail-label">Created</div><div class="detail-value">${dateTime(order.created_at)}</div></div><div><div class="detail-label">Address</div><div class="detail-value">${esc(order.address || "—")}</div></div><div><div class="detail-label">Total</div><div class="detail-value">${money(order.total)}</div></div></div><div class="detail-block"><div class="detail-label">Items and customizations</div><div class="detail-items">${items || '<div class="empty">No item details available.</div>'}</div></div>${order.rejection_reason ? `<div class="detail-block"><div class="detail-label">Rejection reason</div><div class="detail-value">${esc(order.rejection_reason)}</div></div>` : ""}${order.accepted_by ? `<div class="detail-block"><div class="detail-label">Accepted by</div><div class="detail-value">${esc(order.accepted_by)}</div></div>` : ""}${order.rejected_by ? `<div class="detail-block"><div class="detail-label">Rejected by</div><div class="detail-value">${esc(order.rejected_by)}</div></div>` : ""}${notificationKind ? `<div class="detail-block"><div class="detail-label">Customer notification</div><div class="detail-value">${esc(notificationStatus || "not sent")}${order[`${notificationKind}_notification_error`] ? ` · ${esc(order[`${notificationKind}_notification_error`])}` : ""}</div>${notificationStatus === "failed" ? '<button class="btn secondary" id="retryOrderNotification">Retry notification</button>' : ""}</div>` : ""}${order.special_instructions ? `<div class="detail-block"><div class="detail-label">Special instructions</div><div class="detail-value">${esc(order.special_instructions)}</div></div>` : ""}${order.general_note ? `<div class="detail-block"><div class="detail-label">Customer note</div><div class="detail-value">${esc(order.general_note)}</div></div>` : ""}${history ? `<div class="detail-block"><div class="detail-label">Status history</div>${history}</div>` : ""}${order.status !== "rejected" ? '<div class="detail-block"><label class="detail-label" for="nextOrderStatus">Update status</label><div style="display:flex;gap:8px"><select id="nextOrderStatus"><option>preparing</option><option>ready</option><option>out_for_delivery</option><option>delivered</option><option>completed</option><option>cancelled</option></select><button class="btn secondary" id="saveOrderStatus">Update</button></div></div>' : ""}`;
                     const actions = order.status === "pending" ? '<button class="btn secondary" data-close>Close</button><button class="btn danger" id="rejectOrder">Reject</button><button class="btn" id="acceptOrder">Accept</button>' : '<button class="btn secondary" data-close>Close</button>';
-                    openModal(`Order ${order.order_id}`, body, actions);
+                    const bodyWithNotes = body + (order.general_note ? `<div class="detail-block"><div class="detail-label">General notes and requests</div><div class="detail-value">${esc(order.general_note)}</div></div>` : "");
+                    openModal(`Order ${order.order_id}`, bodyWithNotes, actions);
                     $("#acceptOrder")?.addEventListener("click", () => setOrderStatus(order.order_id, "accepted"));
                     $("#rejectOrder")?.addEventListener("click", () => rejectOrder(order.order_id));
                     $("#saveOrderStatus")?.addEventListener("click", () => setOrderStatus(order.order_id, $("#nextOrderStatus").value));
@@ -1562,102 +1481,6 @@
             });
             $("#addCustomization").addEventListener("click", editCustomization);
             $("#manageCategories").addEventListener("click", openCategories);
-        </script>
-    </body>
-</html>
-            }
-
-            function editCustomization() {
-                const body = `<form id="customizationForm"><div class="form-grid"><div class="field"><label>Name</label><input name="name" required placeholder="Extra cheese"></div><div class="field"><label>Category</label><select name="category"><option>extra</option><option>removal</option><option>preparation</option><option>spice</option><option>packaging</option><option>instruction</option></select></div><div class="field"><label>Price (NPR, blank if uncertain)</label><input name="price" type="number" min="0" step="1"></div><div class="field"><label><input name="available" type="checkbox" checked> Available</label></div></div><div id="customizationError" class="error"></div></form>`;
-                openModal(
-                    "Add customization",
-                    body,
-                    '<button class="btn secondary" data-close>Cancel</button><button class="btn" id="saveCustomization">Save</button>',
-                );
-                $("#saveCustomization").addEventListener("click", async () => {
-                    const form = $("#customizationForm");
-                    const data = Object.fromEntries(new FormData(form));
-                    data.available = form.elements.available.checked;
-                    data.price = data.price === "" ? null : Number(data.price);
-                    try {
-                        await api("/api/customizations", { method: "POST", body: JSON.stringify(data) });
-                        closeModal();
-                        toast("Customization saved");
-                        loadCustomizations();
-                    } catch (error) {
-                        $("#customizationError").textContent = error.message;
-                    }
-                });
-            }
-            (async () => {
-                try {
-                    const session = await api("/api/admin/session");
-                    if (session.authenticated) showApp();
-                    else {
-                        showLogin();
-                        if (!session.configured)
-                            $("#loginError").textContent =
-                                "Admin login is not configured. Set ADMIN_PASSWORD_HASH and ADMIN_SESSION_SECRET in .env.";
-                    }
-                } catch {
-                    showLogin();
-                }
-            })();
-            $$(".nav button").forEach(button => button.addEventListener("click", () => setPage(button.dataset.page)));
-            $$("[data-goto]").forEach(button => button.addEventListener("click", () => setPage(button.dataset.goto)));
-            $("#dateRange").addEventListener("change", () => loadDashboard());
-            $("#quickAdd").addEventListener("click", () => {
-                loadProducts().then(() => editProduct());
-            });
-            $("#addProduct").addEventListener("click", () => editProduct());
-            $("#productSearch").addEventListener("input", () => loadProducts());
-            $("#showArchived").addEventListener("change", () => loadProducts());
-            $("#orderSearch").addEventListener("input", () => loadOrders());
-            $("#orderStatus").addEventListener("change", () => loadOrders());
-            $("#orderFrom").addEventListener("change", () => loadOrders());
-            $("#orderTo").addEventListener("change", () => loadOrders());
-            $("#customerSearch").addEventListener("input", () => loadCustomers());
-            $("#saveSettings").addEventListener("click", saveSettings);
-            $("#loginForm").addEventListener("submit", async event => {
-                event.preventDefault();
-                $("#loginError").textContent = "";
-                const button = $("button[type=submit]", event.currentTarget);
-                button.disabled = true;
-                try {
-                    await api("/api/admin/login", {
-                        method: "POST",
-                        body: JSON.stringify({ password: $("#password").value }),
-                    });
-                    $("#password").value = "";
-                    showApp();
-                } catch (error) {
-                    $("#loginError").textContent = error.message;
-                } finally {
-                    button.disabled = false;
-                }
-            });
-            $("#logout").addEventListener("click", async () => {
-                try {
-                    await api("/api/admin/logout", { method: "POST", body: "{}" });
-                } finally {
-                    showLogin();
-                }
-            });
-            (async () => {
-                try {
-                    const session = await api("/api/admin/session");
-                    if (session.authenticated) showApp();
-                    else {
-                        showLogin();
-                        if (!session.configured)
-                            $("#loginError").textContent =
-                                "Admin login is not configured. Set ADMIN_PASSWORD_HASH and ADMIN_SESSION_SECRET in .env.";
-                    }
-                } catch {
-                    showLogin();
-                }
-            })();
-            $("#addCustomization").addEventListener("click", editCustomization);
         </script>
     </body>
 </html>

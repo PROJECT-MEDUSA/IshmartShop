@@ -183,7 +183,7 @@ class Cart:
             for extra in custom.get("selected_extras", []):
                 option = option_lookup.get(str(extra).casefold())
                 if option and option.get("price") is not None:
-                    customization_total += int(option["price"])
+                    customization_total += int(option["price"]) * quantity
         return base_total + customization_total
 
     def summary(self, items=None, database=None, include_customer=False):
@@ -206,7 +206,11 @@ class Cart:
                 lines.append(f"{quantity}x {name} – NPR {product['price'] * quantity} (NPR {product['price']} each)")
                 custom = self.item_customizations.get(name, {})
                 for extra in custom.get("selected_extras", []):
-                    lines.append(f"  + Extra: {extra}")
+                    option = next((entry for entry in getattr(database, "list_customizations", lambda **_kwargs: [])(include_unavailable=False)
+                                   if str(entry["name"]).casefold() == str(extra).casefold()), None) if database else None
+                    charge = int(option["price"]) * quantity if option and option.get("price") is not None else 0
+                    suffix = f" (NPR {charge})" if charge else ""
+                    lines.append(f"  + Extra: {extra}{suffix}")
                 for removed in custom.get("removed_ingredients", []):
                     lines.append(f"  - No: {removed}")
                 for pref in custom.get("preparation_preferences", []):
@@ -523,6 +527,12 @@ def _ensure_item_customization(cart, name):
     })
 
 
+def _append_general_note(cart, note):
+    note = str(note or "").strip()[:1000]
+    if note and note.casefold() not in cart.general_note.casefold():
+        cart.general_note = "; ".join(part for part in (cart.general_note, note) if part)[:1000]
+
+
 def process_customer_message(cart: Cart, text: str, database=None, sender_phone=""):
     repository = database or db
     stripped = text.strip()
@@ -547,10 +557,10 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             return "Thek cha, ke change garne?", None
 
     if _matches(r"\b(total|kati bhayo|kati bho|kati cha|bill|jamma)\b|जम्मा|कति", normalized):
-        return (f"Tapai ko current total NPR {cart.total(items)} ho." if cart.items else "Your cart is empty."), None
+        return (f"Tapai ko current total NPR {cart.total(items, repository)} ho." if cart.items else "Your cart is empty."), None
 
     if _matches(r"\b(what have i ordered|what is in my cart|my cart|cart|mero order|order ma|order dekha|k k bhayo|k k cha|summary)\b|मेरो अर्डर|के के", normalized):
-        return cart.summary(items), None
+        return cart.summary(items, repository), None
 
     if _matches(r"\b(menu|available|paucha|pauxa|menu dekha)\b", normalized):
         return menu_text(repository), None
@@ -577,7 +587,7 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
                 quantity = cart.pending_quantity
                 cart.pending_quantity = 0
                 cart.add(product, quantity)
-                return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items)}", None
+                return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items, repository)}", None
             cart.last_item = product["name"]
             cart.pending_question = "momo_quantity"
             return f"Huss, {product['name']}. Kati plate?", None
@@ -589,7 +599,7 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         cart.pending_question = ""
         if product:
             cart.add(product, quantity)
-            return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items)}", None
+            return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items, repository)}", None
 
     if _matches(r"\b(pickup|takeaway|take away)\b", normalized):
         cart.delivery = "Pickup"
@@ -637,7 +647,7 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
     if re.search(r"general note|order note", stripped, re.I):
         note_match = re.search(r"(?:general note|order note)\s*[:=-]?\s*(.+)", stripped, re.I)
         if note_match:
-            cart.general_note = note_match.group(1).strip()[:1000]
+            _append_general_note(cart, note_match.group(1))
             return "General order note save gare.", None
     custom_target = _customization_target(cart)
     custom = _ensure_item_customization(cart, custom_target) if custom_target else None
@@ -649,11 +659,11 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             for common_name in ("extra sauce", "extra cheese", "extra chutney"):
                 if re.search(common_name, stripped, re.I):
                     option = next((entry for entry in known if common_name.split("extra ", 1)[1] in entry["name"].casefold()), None)
-        if option and custom:
+        if option and option.get("price") is not None and custom:
             custom["selected_extras"] = list(dict.fromkeys([*custom["selected_extras"], option["name"]]))
             return f"Huss hajur, {option['name']} add gare hai.", None
-        if custom:
-            return "Maaf garnuhola, yo customization admin le configure gareko chaina. I did not add an extra charge.", None
+        _append_general_note(cart, stripped)
+        return "Huss hajur, yo request order note ma save gare. Shopkeeper le fulfill garna milchha ki confirm garnuhunchha; extra charge add gareko chaina.", None
 
     if re.search(r"\b(no|without|nahalnu|nahalne|remove|hata)\b", normalized) and custom:
         remove_match = re.search(r"(?:no|without|nahalnu|nahalne|remove|hata)\s+([a-zA-Z\u0900-\u097f ]+)", stripped, re.I)
@@ -669,18 +679,31 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             custom["removed_ingredients"] = list(dict.fromkeys([*custom["removed_ingredients"], removed]))
             return f"Huss, {removed} nahalne bhanera note gare.", None
 
-    if re.search(r"extra spicy|ali spicy|piro|spicy|tikha", stripped, re.I) and custom:
-        custom["preparation_preferences"] = list(dict.fromkeys([*custom["preparation_preferences"], "Extra spicy"]))
-        return "Huss hajur, extra spicy banaune bhanera note gare.", None
+    if re.search(r"less spicy|mild|kam piro|piro kam|piro nahal|not spicy|ali spicy|extra spicy|piro|spicy|tikha", stripped, re.I):
+        less_spicy = bool(re.search(r"less spicy|mild|kam piro|piro kam|piro nahal|not spicy", stripped, re.I))
+        preference = "Less spicy" if less_spicy else "Extra spicy"
+        if custom:
+            custom["preparation_preferences"] = list(dict.fromkeys([*custom["preparation_preferences"], preference]))
+        else:
+            _append_general_note(cart, stripped)
+        return f"Huss hajur, {preference.lower()} request save gare. Shopkeeper le fulfill garna milchha ki confirm garnuhunchha.", None
 
     if re.search(r"separate|alag|alagai|pack.*separate", stripped, re.I) and custom:
         custom["packaging_preferences"] = list(dict.fromkeys([*custom["packaging_preferences"], "Pack separately"]))
         return "Huss, separate rakhne bhanera note gare.", None
 
+    if re.search(r"separate|alag|alagai|pack.*separate", stripped, re.I):
+        _append_general_note(cart, stripped)
+        return "Huss hajur, separate packaging request order note ma save gare. Shopkeeper le fulfill garna milchha ki confirm garnuhunchha.", None
+
+    if not mentions and re.search(r"(please|pls|kindly|haldinus|haldinu|rakhnu|rakhidinu|garidinu|garera)", normalized, re.I):
+        _append_general_note(cart, stripped)
+        return "Huss hajur, request order note ma save gare. Shopkeeper le fulfill garna milchha ki confirm garnuhunchha.", None
+
     if re.search(r"general note|order note", stripped, re.I):
         note_match = re.search(r"(?:general note|order note)\s*[:=-]?\s*(.+)", stripped, re.I)
         if note_match:
-            cart.general_note = note_match.group(1).strip()[:1000]
+            _append_general_note(cart, note_match.group(1))
             return "General order note save gare.", None
 
     instructions_match = re.search(r"(?:special instructions?|khas)\s*[:=-]?\s*(.+)", stripped, re.I)
@@ -695,7 +718,25 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         cart.pending_question = ""
         if product:
             cart.add(product, quantity)
-            return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items)}", None
+            return f"Huss, {quantity}x {product['name']} cart ma add bhayo.\n{cart.summary(items, repository)}", None
+
+    momo_variant_question = re.search(r"\b(pork|buff|chicken|veg|vegetable|jhol)\s+momos?\b|\bmomos?\s+(pork|buff|chicken|veg|vegetable|jhol)\b", normalized)
+    if momo_variant_question:
+        variant = next(group for group in momo_variant_question.groups() if group)
+        variant = "veg" if variant == "vegetable" else variant
+        matching = [item for item in items if "momo" in item["name"].casefold() and variant in item["name"].casefold()]
+        if matching and QUESTION_PATTERN.search(stripped):
+            product = matching[0]
+            return f"Ho, {product['name']} available cha. NPR {product['price']} ho. Order garnu huncha?", None
+        if not matching:
+            alternatives = [item["name"] for item in items if "momo" in item["name"].casefold()]
+            if alternatives:
+                return f"Maaf garnuhola, {variant.title()} Momo ahile available chaina. Available momo: {', '.join(alternatives)}.", None
+            return f"Maaf garnuhola, {variant.title()} Momo menu ma chaina.\n{menu_text(repository)}", None
+
+    if re.search(r"\b(extra sauce|extra cheese|less spicy|more spicy|separate packaging|separate pack)\b", normalized):
+        _append_general_note(cart, stripped)
+        return "Huss hajur, yo request order note ma save gare. Shopkeeper le fulfill garna milchha ki confirm garnuhunchha; extra charge add gareko chaina.", None
 
     generic_family = None
     generic_match = None
@@ -729,7 +770,7 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             cart.pending_question = f"{generic_family}_variant"
             cart.pending_quantity = quantity if 1 <= quantity <= 99 else 0
             choices = ", ".join(item["name"] for item in family_items)
-            prefix = f"Cart update bhayo:\n{cart.summary(items)}\n" if mentions else ""
+            prefix = f"Cart update bhayo:\n{cart.summary(items, repository)}\n" if mentions else ""
             return f"{prefix}Kun {generic_family} chahiyeko ho: {choices}?", None
     if mentions and QUESTION_PATTERN.search(stripped):
         unique_products = list({hit[2]["name"]: hit[2] for hit in mentions}.values())
@@ -762,7 +803,7 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
             for _start, _end, product in mentions:
                 cart.remove(product)
                 removed.append(product["name"])
-            return f"{', '.join(removed)} cart bata hataiyo.\n{cart.summary(items)}", None
+            return f"{', '.join(removed)} cart bata hataiyo.\n{cart.summary(items, repository)}", None
         changed = []
         for (_start, _end, product), quantity in zip(mentions, quantities):
             if set_quantity and product["name"] in cart.items:
@@ -772,14 +813,14 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
                 cart.add(product, quantity)
                 changed.append(f"{quantity}x {product['name']}")
         if len(changed) == 1:
-            return f"Huss, {changed[0]} cart ma add/update bhayo.\n{cart.summary(items)}", None
-        return "Huss, cart update bhayo:\n" + "\n".join(changed) + f"\nTOTAL: NPR {cart.total(items)}", None
+            return f"Huss, {changed[0]} cart ma add/update bhayo.\n{cart.summary(items, repository)}", None
+        return "Huss, cart update bhayo:\n" + "\n".join(changed) + f"\nTOTAL: NPR {cart.total(items, repository)}", None
 
     if _matches(r"\b(another|one more|arko|ajhai euta|add gara|add gar)\b", normalized) and cart.last_item:
         product = next((item for item in items if item["name"] == cart.last_item), None)
         if product:
             cart.add(product, 1)
-            return f"Huss, 1x {product['name']} थपियो.\n{cart.summary(items)}", None
+            return f"Huss, 1x {product['name']} थपियो.\n{cart.summary(items, repository)}", None
 
     if CHECKOUT_PATTERN.search(normalized) or _matches(r"\b(confirm|checkout|complete order)\b", normalized):
         if not cart.items:
@@ -789,6 +830,10 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
     if _matches(r"\b(confirm|pakkai|yes|haan|ho)\b", normalized) and cart.items and cart.state != "awaiting_customer_confirmation":
         return _next_checkout_question(cart, repository), None
 
+    classified = classify_customer_intent(stripped, repository)
+    if classified["intent"] == "UNAVAILABLE_ITEM":
+        alternatives = ", ".join(item["name"] for item in items)
+        return f"Maaf garnuhola, {classified['product']} menu ma available chaina. Available items: {alternatives}.", None
     return None, None
 
 

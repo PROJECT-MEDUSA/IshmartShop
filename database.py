@@ -383,23 +383,39 @@ class Database:
             db.execute("INSERT INTO customers(phone, name, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE customers.name END, updated_at=excluded.updated_at",
                        (phone, customer_name, now, now))
             customer_id = db.execute("SELECT id FROM customers WHERE phone=?", (phone,)).fetchone()[0]
+            item_customizations = getattr(cart, "item_customizations", {})
+            configured_extras = {
+                row["name"].casefold(): row
+                for row in db.execute("SELECT name, price FROM customization_options WHERE available=1 AND price IS NOT NULL")
+            }
+            valid_item_customizations = {}
+            general_notes = [str(getattr(cart, "general_note", "") or "").strip()]
+            for item_name, custom in item_customizations.items():
+                valid_extras = []
+                for extra_name in custom.get("selected_extras", []):
+                    extra = configured_extras.get(str(extra_name).strip().casefold())
+                    if extra:
+                        valid_extras.append(extra["name"])
+                    else:
+                        general_notes.append(f"Unpriced add-on request (shopkeeper to confirm): {str(extra_name).strip()}")
+                valid_item_customizations[item_name] = {**custom, "selected_extras": valid_extras}
+            general_note = "; ".join(dict.fromkeys(note for note in general_notes if note))[:1000]
             cursor = db.execute("""
                                 INSERT INTO orders(order_id, customer_id, customer_phone, customer_name, customer_chat_id, status, total, fulfillment, address,
                                    special_instructions, general_note, confirmation_key, created_at, updated_at)
                                 VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?)
             """, (customer_id, phone, customer_name, getattr(cart, "customer_chat_id", ""),
                 cart.delivery, cart.address,
-                  getattr(cart, "special_instructions", ""), getattr(cart, "general_note", ""),
+                                    getattr(cart, "special_instructions", ""), general_note,
                   confirmation_key or None, now, now))
             order_row_id = cursor.lastrowid
             order_id = f"ISH-{uuid.uuid4().hex[:8].upper()}"
             total = 0
-            item_customizations = getattr(cart, "item_customizations", {})
             for name, quantity in cart.items.items():
                 product = db.execute("SELECT id, name, price FROM products WHERE name=? COLLATE NOCASE AND archived=0 AND available=1", (name,)).fetchone()
                 if not product:
                     raise ValueError(f"Product is unavailable: {name}")
-                custom = item_customizations.get(name, {}) if isinstance(item_customizations, dict) else {}
+                custom = valid_item_customizations.get(name, {}) if isinstance(valid_item_customizations, dict) else {}
                 selected_extras = list(dict.fromkeys(str(x).strip() for x in custom.get("selected_extras", []) if str(x).strip()))
                 removed = list(dict.fromkeys(str(x).strip() for x in custom.get("removed_ingredients", []) if str(x).strip()))
                 preparation = list(dict.fromkeys(str(x).strip() for x in custom.get("preparation_preferences", []) if str(x).strip()))
@@ -408,11 +424,8 @@ class Database:
                 customization_charge = 0
                 uncertain = 0
                 for extra_name in selected_extras:
-                    option = db.execute("SELECT price FROM customization_options WHERE name=? COLLATE NOCASE AND available=1", (extra_name,)).fetchone()
-                    if not option or option["price"] is None:
-                        uncertain = 1
-                    else:
-                        customization_charge += int(option["price"])
+                    option = configured_extras.get(extra_name.casefold())
+                    customization_charge += int(option["price"]) if option else 0
                 line_total = int(product["price"] + customization_charge) * int(quantity)
                 total += line_total
                 cursor_item = db.execute("""
@@ -426,7 +439,7 @@ class Database:
                       instructions, customization_charge, uncertain))
                 item_id = cursor_item.lastrowid
                 for extra_name in selected_extras:
-                    option = db.execute("SELECT name, category, price FROM customization_options WHERE name=? COLLATE NOCASE", (extra_name,)).fetchone()
+                    option = db.execute("SELECT name, category, price FROM customization_options WHERE name=? COLLATE NOCASE AND available=1 AND price IS NOT NULL", (extra_name,)).fetchone()
                     if option:
                         charge = int(option["price"] or 0)
                         db.execute("""

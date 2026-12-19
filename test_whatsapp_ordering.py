@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from commerce import Cart, process_customer_message
+from commerce import Cart, format_owner_notification, process_customer_message
 from database import Database
 
 
@@ -33,6 +33,98 @@ class WhatsAppOrderingTests(unittest.TestCase):
 
     def add_sample_cart(self):
         return self.send("dai 2 plate chicken momo ra 1 cold drink")
+
+    def test_jhol_momo_is_rejected_with_only_live_momo_alternatives(self):
+        class ConfiguredMomoMenu:
+            def __init__(self, repository):
+                self.repository = repository
+
+            def __getattr__(self, name):
+                return getattr(self.repository, name)
+
+            def list_products(self, include_archived=False):
+                products = self.repository.list_products(include_archived=include_archived)
+                products = [item for item in products if item["name"] not in {"Veg Momo"}]
+                products.append({"name": "Pork Momo", "price": None, "available": True, "archived": False, "aliases": []})
+                return products
+
+        answer = self.send("Dai jhol momo cha?", repository=ConfiguredMomoMenu(self.db))
+        self.assertIn("available chaina", answer.lower())
+        self.assertIn("Pork Momo", answer)
+        self.assertIn("Buff Momo", answer)
+        self.assertIn("Chicken Momo", answer)
+        self.assertNotIn("Jhol Momo available", answer)
+        self.assertEqual(Cart.load(self.db, self.phone).items, {})
+
+    def test_unavailable_momo_order_is_not_added_without_question_mark(self):
+        answer = self.send("Jhol momo order gara")
+        self.assertIn("available chaina", answer.lower())
+        self.assertEqual(Cart.load(self.db, self.phone).items, {})
+
+    def test_buff_momo_request_adds_to_existing_cart(self):
+        self.send("2 chicken momo")
+        answer = self.send("Euta buff momo add gara.")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2, "Buff Momo": 1})
+        self.assertIn("Buff Momo", answer)
+
+    def test_order_question_shows_existing_cart(self):
+        self.add_sample_cart()
+        answer = self.send("Mero order ma k k bhayo?")
+        self.assertIn("2x Chicken Momo", answer)
+        self.assertIn("1x Cold Drinks", answer)
+        self.assertNotIn("kati chahinchha", answer.lower())
+
+    def test_unconfigured_extra_sauce_is_saved_without_charge(self):
+        self.send("2 chicken momo")
+        answer = self.send("Extra sauce haldinu hai.")
+        cart = Cart.load(self.db, self.phone)
+        self.assertIn("shopkeeper", answer.lower())
+        self.assertIn("Extra sauce haldinu hai", cart.general_note)
+        self.assertEqual(cart.total(database=self.db), 360)
+        self.complete_details()
+        cart = Cart.load(self.db, self.phone)
+        order = self.db.create_order(cart, cart.customer_phone, cart.customer_name)
+        self.assertIn("Extra sauce haldinu hai", order["general_note"])
+        self.assertIn("General note: Extra sauce haldinu hai.", format_owner_notification(order))
+
+    def test_total_uses_all_existing_cart_items(self):
+        self.add_sample_cart()
+        answer = self.send("Total kati bhayo?")
+        self.assertIn("NPR 420", answer)
+        self.assertEqual(Cart.load(self.db, self.phone).items, {"Chicken Momo": 2, "Cold Drinks": 1})
+
+    def test_checkout_starts_with_existing_cart_and_only_missing_details(self):
+        self.send("2 chicken momo")
+        answer = self.send("Checkout garam.")
+        cart = Cart.load(self.db, self.phone)
+        self.assertIn("full name", answer.lower())
+        self.assertEqual(cart.items, {"Chicken Momo": 2})
+        self.assertEqual(cart.pending_question, "name")
+
+    def test_cheese_request_is_general_unless_configured_as_paid_addon(self):
+        self.send("2 chicken momo")
+        answer = self.send("Cheese pani extra haldinu.")
+        cart = Cart.load(self.db, self.phone)
+        self.assertIn("shopkeeper", answer.lower())
+        self.assertIn("Cheese pani extra haldinu", cart.general_note)
+        self.assertEqual(cart.total(database=self.db), 360)
+
+    def test_special_request_before_item_selection_is_preserved(self):
+        self.send("Please pack the order carefully.")
+        cart = Cart.load(self.db, self.phone)
+        self.assertIn("Please pack the order carefully", cart.general_note)
+
+    def test_viewing_cart_after_multiple_additions_preserves_quantities_and_total(self):
+        self.add_sample_cart()
+        self.send("2 buff momo")
+        answer = self.send("Mero cart dekhauna.")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2, "Cold Drinks": 1, "Buff Momo": 2})
+        self.assertIn("2x Chicken Momo", answer)
+        self.assertIn("1x Cold Drinks", answer)
+        self.assertIn("2x Buff Momo", answer)
+        self.assertIn("NPR 720", answer)
 
     def complete_details(self, address="Ward 5, Bijaypur, Dharan", phone_answer="yes"):
         self.send("checkout")
@@ -305,11 +397,12 @@ class WhatsAppOrderingTests(unittest.TestCase):
         self.assertIn("Extra spicy", custom["preparation_preferences"])
         self.assertIn("Pack separately", custom["packaging_preferences"])
         self.assertIn("sauce separately", cart.general_note)
+        self.assertEqual(cart.total(database=self.db), 420)
         self.complete_details()
         cart = Cart.load(self.db, self.phone)
         cart.confirmation_key = "customization-test-key"
         order = self.db.create_order(cart, cart.customer_phone, cart.customer_name)
-        self.assertGreater(order["total"], 360)
+        self.assertEqual(order["total"], 420)
         self.assertEqual(order["items"][0]["selected_extras"], ["Extra cheese"])
         self.assertEqual(order["general_note"], "Please pack sauce separately")
 

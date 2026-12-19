@@ -45,6 +45,7 @@ from commerce import (
     Cart,
     _verified_sender_phone,
     apply_extracted_intent,
+    classify_customer_intent,
     format_owner_notification,
     menu_text,
     normalize_nepal_phone,
@@ -75,16 +76,24 @@ def ask_ai(text: str, cart: Cart) -> dict:
 You extract customer intent for IshmartShop. Return only JSON with this shape:
 {{"intent":"add|set_quantity|remove|cart|total|checkout|unknown|reply",
   "items":[{{"product":"exact menu product name","quantity":1}}], "reply":"short text"}}
-Use only products and prices in the menu below. Never claim an item was added, an order was
-confirmed, a phone number/address was provided, or a cart is empty. Never invent customer
-details. Python validates and applies all changes; only Python can confirm an order.
-Understand English, Romanized Nepali, Nepali script, mixed language, and typos. If unsure,
-choose unknown or ask one short clarification question.
+The live database menu below is the only source of truth for products and prices. Never
+invent a product, availability, alternative, price, customer detail, or cart content. Do not
+answer menu availability from memory; use an intent and let Python validate it. Distinguish
+adding/removing/changing an item, availability questions, viewing the existing cart, asking
+for its total, checkout, confirmation, and general requests. Unconfigured requests such as
+sauce, cheese, spice level, or packaging are not paid add-ons: classify them as unknown and
+let Python preserve them as notes. Never claim an item was added or an order was confirmed.
+Python validates all menu choices, reads the persisted cart, collects checkout details, and
+alone can confirm an order. Understand English, Romanized Nepali, Nepali script, mixed
+language, and typos. If unsure, choose unknown or ask one short clarification question.
 
 Current message: {text}
 Workflow state: {cart.state}
 Pending question: {cart.pending_question or 'none'}
-Cart: {cart.summary()}
+Cart items (persisted Python state): {json.dumps(cart.items, ensure_ascii=False)}
+Customer details: name={cart.customer_name!r}, phone={cart.customer_phone!r}, address={cart.address!r}
+General note: {cart.general_note or 'none'}
+Paid configured add-ons: {json.dumps({name: data.get('selected_extras', []) for name, data in cart.item_customizations.items()}, ensure_ascii=False)}
 Menu:
 {menu_text()}
 """
@@ -248,7 +257,10 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
     if answer is None and action is None:
         extracted = await asyncio.to_thread(ask_ai, text, cart)
         if extracted.get("intent") == "reply":
-            answer = str(extracted.get("reply", ""))[:500] or "Ali clear bhayena, ke order garnu huncha?"
+            if classify_customer_intent(text, db)["intent"] == "UNAVAILABLE_ITEM":
+                answer = "Maaf garnuhola, yo item menu ma available chaina. Menu bata available item choose garnuhola."
+            else:
+                answer = str(extracted.get("reply", ""))[:500] or "Ali clear bhayena hajur. Menu item, quantity, cart, total, or checkout bare sodhnuhola."
         else:
             answer, action = apply_extracted_intent(cart, extracted, db)
 
