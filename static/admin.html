@@ -835,6 +835,7 @@
                 <nav class="nav" aria-label="Main navigation">
                     <button class="active" data-page="overview"><span class="nav-icon">◫</span>Overview</button>
                     <button data-page="orders"><span class="nav-icon">▤</span>Orders</button>
+                    <button data-page="complaints"><span class="nav-icon">!</span>Complaints</button>
                     <button data-page="products"><span class="nav-icon">◇</span>Products</button>
                     <button data-page="customers"><span class="nav-icon">♧</span>Customers</button>
                     <button data-page="settings"><span class="nav-icon">⚙</span>Settings</button>
@@ -944,6 +945,34 @@
                     </section>
                 </section>
 
+                <section id="complaintsPage" class="page">
+                    <div class="section-title">
+                        <div>
+                            <h2>Customer complaints</h2>
+                            <p>Review escalations, contact customers, and record outcomes.</p>
+                        </div>
+                    </div>
+                    <div class="metrics" id="complaintMetrics"></div>
+                    <section class="panel">
+                        <div class="toolbar">
+                            <select id="complaintStatus" aria-label="Filter complaints by status">
+                                <option value="">All statuses</option>
+                                <option>OPEN</option>
+                                <option>OWNER_NOTIFIED</option>
+                                <option>IN_PROGRESS</option>
+                                <option>RESOLVED</option>
+                                <option>CLOSED</option>
+                            </select>
+                            <select id="complaintPriority" aria-label="Filter complaints by priority">
+                                <option value="">All priorities</option>
+                                <option value="high">High priority</option>
+                                <option value="normal">Normal priority</option>
+                            </select>
+                        </div>
+                        <div id="complaintsTable" class="table-wrap"></div>
+                    </section>
+                </section>
+
                 <section id="productsPage" class="page">
                     <div class="section-title">
                         <div>
@@ -992,6 +1021,22 @@
                     <section class="panel">
                         <div class="panel-body">
                             <div class="field">
+                                <label><input id="shopOpen" type="checkbox" /> Accepting new orders</label>
+                                <div class="subtle">
+                                    Turning this off blocks new cart additions and checkout. Existing order tracking
+                                    remains available.
+                                </div>
+                            </div>
+                            <div class="field">
+                                <label for="shopStatusMessage">Message shown while closed</label>
+                                <textarea
+                                    id="shopStatusMessage"
+                                    rows="2"
+                                    maxlength="300"
+                                    placeholder="We are currently closed and not accepting new orders."
+                                ></textarea>
+                            </div>
+                            <div class="field">
                                 <label for="serviceAreas">Delivery service areas</label>
                                 <textarea id="serviceAreas" rows="5" placeholder="Dharan"></textarea>
                             </div>
@@ -1009,6 +1054,10 @@
                         </div>
                         <div class="panel-body"><div id="customizationsTable" class="table-wrap"></div></div>
                     </section>
+                    <section class="panel" style="margin-top: 18px">
+                        <div class="panel-head"><h2>Recent business actions</h2></div>
+                        <div id="businessActionsTable" class="table-wrap"></div>
+                    </section>
                 </section>
             </main>
         </div>
@@ -1018,12 +1067,13 @@
         <script>
             const $ = (selector, root = document) => root.querySelector(selector);
             const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-            const state = { page: "overview", products: [], orders: [], stats: null };
+            const state = { page: "overview", products: [], orders: [], complaints: [], stats: null };
             let refreshTimer = null;
             let refreshBusy = false;
             const titles = {
                 overview: "Good business starts here",
                 orders: "Orders",
+                complaints: "Customer complaints",
                 products: "Products & menu",
                 customers: "Customers",
                 settings: "Business settings",
@@ -1164,6 +1214,91 @@
                             event.currentTarget.disabled = false;
                         }
                     });
+                } catch (error) {
+                    toast(error.message);
+                    closeModal();
+                }
+            }
+            async function openComplaint(complaintId) {
+                openModal("Complaint details", '<div class="empty">Loading complaint…</div>');
+                try {
+                    const complaint = await api(`/api/complaints/${encodeURIComponent(complaintId)}`);
+                    const transcript = (complaint.conversation || [])
+                        .map(
+                            turn =>
+                                `<div class="detail-item"><strong>${esc(turn.role === "user" ? "Customer" : "Assistant")}</strong><span>${esc(turn.text)}</span></div>`,
+                        )
+                        .join("");
+                    const events = (complaint.events || [])
+                        .map(
+                            event =>
+                                `<div class="subtle">${dateTime(event.created_at)} · ${esc(event.actor)} · ${esc(event.action)}${event.details ? ` · ${esc(event.details)}` : ""}</div>`,
+                        )
+                        .join("");
+                    const failedOwner =
+                        complaint.owner_notification_status === "failed" ||
+                        complaint.owner_notification_status === "pending";
+                    const failedCustomer =
+                        ["RESOLVED", "CLOSED"].includes(complaint.status) &&
+                        complaint.resolution_notification_status !== "sent";
+                    const body = `<div class="detail-grid"><div><div class="detail-label">Complaint</div><div class="detail-value">${esc(complaint.complaint_id)}</div></div><div><div class="detail-label">Priority / category</div><div class="detail-value">${esc(complaint.priority.toUpperCase())} · ${esc(complaint.category)}</div></div><div><div class="detail-label">Customer</div><div class="detail-value">${esc(complaint.customer_phone || "—")}</div></div><div><div class="detail-label">Related order</div><div class="detail-value">${esc(complaint.order_id || "Not linked")}</div></div><div><div class="detail-label">Created</div><div class="detail-value">${dateTime(complaint.created_at)}</div></div><div><div class="detail-label">Owner notification</div><div class="detail-value">${esc(complaint.owner_notification_status)}${complaint.owner_notification_error ? ` · ${esc(complaint.owner_notification_error)}` : ""}</div></div></div><div class="detail-block"><div class="detail-label">Customer message</div><div class="detail-value" style="white-space:pre-wrap">${esc(complaint.original_message)}</div></div><div class="detail-block"><div class="detail-label">AI summary</div><div class="detail-value">${esc(complaint.summary)}</div></div><div class="detail-block"><label class="detail-label" for="complaintStatusEdit">Status</label><select id="complaintStatusEdit"><option>OPEN</option><option>OWNER_NOTIFIED</option><option>IN_PROGRESS</option><option>RESOLVED</option><option>CLOSED</option></select></div><div class="detail-block"><label class="detail-label" for="complaintResolutionNotes">Resolution notes</label><textarea id="complaintResolutionNotes" rows="3" maxlength="2000">${esc(complaint.resolution_notes || "")}</textarea><div class="subtle">Saving as resolved or closed sends a customer update through WhatsApp.</div></div>${transcript ? `<div class="detail-block"><div class="detail-label">Recent conversation</div><div class="detail-items">${transcript}</div></div>` : ""}${events ? `<div class="detail-block"><div class="detail-label">Activity</div>${events}</div>` : ""}`;
+                    const buttons = [
+                        '<button class="btn secondary" data-close>Close</button>',
+                        '<button class="btn" id="saveComplaint">Save update</button>',
+                    ];
+                    if (failedOwner)
+                        buttons.push(
+                            '<button class="btn secondary" id="retryOwnerComplaint">Retry owner alert</button>',
+                        );
+                    if (failedCustomer)
+                        buttons.push(
+                            '<button class="btn secondary" id="retryCustomerComplaint">Retry customer update</button>',
+                        );
+                    openModal(`Complaint ${complaint.complaint_id}`, body, buttons.join(""));
+                    $("#complaintStatusEdit").value = complaint.status;
+                    $("#saveComplaint").addEventListener("click", async event => {
+                        event.currentTarget.disabled = true;
+                        try {
+                            const updated = await api(`/api/complaints/${encodeURIComponent(complaintId)}`, {
+                                method: "PATCH",
+                                body: JSON.stringify({
+                                    status: $("#complaintStatusEdit").value,
+                                    resolution_notes: $("#complaintResolutionNotes").value,
+                                }),
+                            });
+                            toast(
+                                updated.resolution_notification_status === "sent"
+                                    ? "Complaint updated and customer notified"
+                                    : "Complaint updated",
+                            );
+                            closeModal();
+                            await loadComplaints();
+                        } catch (error) {
+                            toast(error.message);
+                            event.currentTarget.disabled = false;
+                        }
+                    });
+                    async function retryComplaint(kind, button) {
+                        button.disabled = true;
+                        try {
+                            await api(`/api/complaints/${encodeURIComponent(complaintId)}/notifications/retry`, {
+                                method: "POST",
+                                body: JSON.stringify({ kind }),
+                            });
+                            toast("Notification retry finished");
+                            await openComplaint(complaintId);
+                            await loadComplaints();
+                        } catch (error) {
+                            toast(error.message);
+                            button.disabled = false;
+                        }
+                    }
+                    $("#retryOwnerComplaint")?.addEventListener("click", event =>
+                        retryComplaint("owner", event.currentTarget),
+                    );
+                    $("#retryCustomerComplaint")?.addEventListener("click", event =>
+                        retryComplaint("resolution", event.currentTarget),
+                    );
                 } catch (error) {
                     toast(error.message);
                     closeModal();
@@ -1389,15 +1524,18 @@
                 try {
                     if (name === "overview") await loadDashboard();
                     if (name === "orders") await loadOrders();
+                    if (name === "complaints") await loadComplaints();
                     if (name === "products") await loadProducts();
                     if (name === "customers") await loadCustomers();
                     if (name === "settings") {
                         await loadSettings();
                         await loadCustomizations();
+                        await loadBusinessActions();
                     }
                 } catch (error) {
                     const roots = {
                         orders: "#ordersTable",
+                        complaints: "#complaintsTable",
                         products: "#productsTable",
                         customers: "#customersTable",
                         settings: "#settingsError",
@@ -1414,10 +1552,23 @@
             async function loadSettings() {
                 const settings = await api("/api/business-settings");
                 $("#serviceAreas").value = (settings.service_areas || []).join("\n");
+                $("#shopOpen").checked = settings.shop_open !== false;
+                $("#shopStatusMessage").value = settings.shop_status_message || "";
                 $("#settingsError").textContent = "";
+            }
+            async function loadBusinessActions() {
+                const events = await api("/api/business-actions");
+                $("#businessActionsTable").innerHTML = events.length
+                    ? `<table><thead><tr><th>Action</th><th>Entity</th><th>Actor</th><th>Change</th><th>Time</th></tr></thead><tbody>${events.map(event => `<tr><td>${esc(event.action)}</td><td>${esc(event.entity || "—")}</td><td>${esc(event.actor)}</td><td>${esc(JSON.stringify(event.before))} → ${esc(JSON.stringify(event.after))}</td><td>${dateTime(event.created_at)}</td></tr>`).join("")}</tbody></table>`
+                    : '<div class="empty">No audited business changes yet.</div>';
             }
             async function saveSettings() {
                 $("#settingsError").textContent = "";
+                if (
+                    !$("#shopOpen").checked &&
+                    !window.confirm("Stop accepting new orders? Current order tracking will remain available.")
+                )
+                    return;
                 const serviceAreas = $("#serviceAreas")
                     .value.split(/[\n,]/)
                     .map(area => area.trim())
@@ -1426,9 +1577,15 @@
                     $("#saveSettings").disabled = true;
                     const settings = await api("/api/business-settings", {
                         method: "PUT",
-                        body: JSON.stringify({ service_areas: serviceAreas }),
+                        body: JSON.stringify({
+                            service_areas: serviceAreas,
+                            shop_open: $("#shopOpen").checked,
+                            shop_status_message: $("#shopStatusMessage").value.trim(),
+                        }),
                     });
                     $("#serviceAreas").value = settings.service_areas.join("\n");
+                    $("#shopOpen").checked = settings.shop_open;
+                    $("#shopStatusMessage").value = settings.shop_status_message || "";
                     toast("Business settings saved");
                 } catch (error) {
                     $("#settingsError").textContent = error.message;
@@ -1551,6 +1708,36 @@
                 renderOrdersTable($("#ordersTable"), rows);
                 clearLoading($("#ordersTable"));
             }
+            async function loadComplaints() {
+                const params = new URLSearchParams();
+                if ($("#complaintStatus").value) params.set("status", $("#complaintStatus").value);
+                if ($("#complaintPriority").value) params.set("priority", $("#complaintPriority").value);
+                const [rows, summary] = await Promise.all([
+                    api(`/api/complaints?${params}`),
+                    api("/api/complaints/summary"),
+                ]);
+                $("#complaintMetrics").innerHTML = [
+                    ["Active", summary.active, "Open and in progress"],
+                    ["High priority", summary.high_priority, "Needs prompt review"],
+                    ["Pending owner", summary.pending_owner, "Awaiting owner attention"],
+                    ["Failed notifications", summary.failed_notifications, "Retry from complaint details"],
+                    ["Resolved", summary.resolved, "Resolved or closed"],
+                ]
+                    .map(
+                        ([label, value, note]) =>
+                            `<article class="metric"><div class="metric-label">${label}</div><div class="metric-value">${esc(value)}</div><div class="metric-note">${note}</div></article>`,
+                    )
+                    .join("");
+                state.complaints = rows;
+                const root = $("#complaintsTable");
+                root.innerHTML = rows.length
+                    ? `<table><thead><tr><th>Priority</th><th>Complaint</th><th>Customer</th><th>Order</th><th>Status</th><th>Owner alert</th><th>Opened</th></tr></thead><tbody>${rows.map(row => `<tr data-complaint="${esc(row.complaint_id)}"><td><span class="badge ${row.priority === "high" ? "rejected" : "pending"}">${esc(row.priority.toUpperCase())}</span></td><td><strong>${esc(row.category.replaceAll("_", " "))}</strong><div class="subtle">${esc(row.summary)}</div></td><td>${esc(row.customer_phone || "—")}</td><td>${esc(row.order_id || "—")}</td><td><span class="badge">${esc(row.status)}</span></td><td>${esc(row.owner_notification_status)}${row.owner_notification_status === "failed" ? ` · ${esc(row.owner_notification_error)}` : ""}</td><td>${dateTime(row.created_at)}</td></tr>`).join("")}</tbody></table>`
+                    : '<div class="empty">No complaints match these filters.</div>';
+                clearLoading(root);
+                $$("[data-complaint]", root).forEach(row =>
+                    row.addEventListener("click", () => openComplaint(row.dataset.complaint)),
+                );
+            }
             async function loadProducts() {
                 showLoading($("#productsTable"));
                 const archived = $("#showArchived").checked;
@@ -1650,6 +1837,8 @@
             $("#orderStatus").addEventListener("change", () => loadOrders());
             $("#orderFrom").addEventListener("change", () => loadOrders());
             $("#orderTo").addEventListener("change", () => loadOrders());
+            $("#complaintStatus").addEventListener("change", () => loadComplaints());
+            $("#complaintPriority").addEventListener("change", () => loadComplaints());
             $("#customerSearch").addEventListener("input", () => loadCustomers());
             $("#saveSettings").addEventListener("click", saveSettings);
             $("#loginForm").addEventListener("submit", async event => {

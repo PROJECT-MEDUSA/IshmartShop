@@ -15,6 +15,7 @@ Customers already message local shops in informal English, Romanized Nepali, and
 5. At checkout, Python validates customer details and the service area before creating an order.
 6. The owner receives an order notification and can accept or reject from the dashboard or WhatsApp.
 7. Customers receive status updates as the order moves through its lifecycle.
+8. Complaint messages are classified into a structured case, stored before notification, and escalated to the owner through the same WAHA sender.
 
 ## Key technical decisions
 
@@ -23,6 +24,14 @@ Customers already message local shops in informal English, Romanized Nepali, and
 - **Structured output:** Gemini is asked for schema-constrained JSON rather than free-form commands. The backend still validates the result; structured output is an input contract, not a trust boundary.
 - **Service-area checks:** Delivery addresses are checked against configured service areas. The demo menu is test data and should be replaced before serving real customers.
 - **SQLite is the primary store:** Orders, carts, products, settings, and conversation context use the same SQLite database. MongoDB files are retained only as an optional migration path.
+- **Complaints are durable cases:** A complaint keeps its original message, recent conversation, category, priority, optional sender-owned order reference, summary provenance, notification state, resolution notes, and audit events. A failed owner alert remains visible and can be retried from the dashboard.
+- **Business changes require an authorized owner:** Shop closure and WhatsApp product-availability changes require a second confirmation and are audited. Closed shops reject new cart additions and checkout; existing order tracking remains available.
+
+## Complaints and owner controls
+
+The authenticated dashboard has a Complaints queue with active/high-priority/pending-owner/resolved counts. Open a complaint to review the customer message and conversation, update its status, add resolution notes, and retry failed owner or customer notifications. Status changes to `RESOLVED` or `CLOSED` attempt a customer WhatsApp update; delivery state is recorded separately from complaint resolution.
+
+Verified owners can reply to complaint alerts with `complaint CMP-ID`, `working CMP-ID`, or `resolve CMP-ID <notes>`. They can request `close shop` and then confirm with `confirm business change`, or request `We're out of Chicken Momo` and confirm with `confirm availability`. Product changes require an exact active menu name. Customers cannot execute these owner commands. Refunds, payment verification, and cancellations remain owner decisions; the assistant records and escalates the request without claiming an outcome.
 
 ## Demo flow
 
@@ -56,8 +65,7 @@ Use the seeded demo menu (Buff Momo, Chicken Momo, Veg Momo, Chicken Chowmein, B
     - Customer: `confirm`
     - Bot: Creates a pending order and returns its order ID.
 10. **Owner review**
-
-- Owner: Receives the order summary in WhatsApp; can reply `accept <order-id>` or `reject <order-id> <reason>`, or make the decision in the admin dashboard.
+    - Owner: Receives the order summary in WhatsApp; can reply `accept <order-id>` or `reject <order-id> <reason>`, or make the decision in the admin dashboard.
 
 The service-area rejection is a branch demonstration; run it separately from the successful checkout so the owner notification can be shown for a confirmed order.
 
@@ -117,7 +125,7 @@ SQLite (menu, carts, conversation history, orders)
        +----> Owner WhatsApp notification
 ```
 
-The dashboard is served at `/admin`; its authenticated API manages orders, products, categories, customizations, and service areas. The WhatsApp handler and conversation logic remain in `app.py`; admin API routes live in `admin_routes.py`.
+The dashboard is served at `/admin`; its authenticated API manages orders, complaints, products, categories, customizations, service areas, and shop status. The WhatsApp handler and conversation logic remain in `app.py`; admin API routes live in `admin_routes.py`.
 
 ## Judges / Demo notes
 
@@ -125,6 +133,6 @@ In a 90-second pitch, highlight:
 
 1. **Real mixed-language ordering:** Show an English/Romanized Nepali conversation with a correction and a quantity follow-up.
 2. **AI with a deterministic boundary:** Gemini proposes structured operations, while Python validates the live menu and applies the full plan atomically with undo.
-3. **A complete shop workflow:** Show the service-area check, pending order in the dashboard, owner approval, and customer status notification.
+3. **Human escalation with a record:** Report a late/missing order, show the owner alert and dashboard case, then resolve it and show the customer update.
 
 For a reliable demo, verify WAHA connectivity and the Gemini key first, use a reachable webhook URL, and keep the sample menu loaded. Owner notification delivery depends on the paired/configured owner destination being reachable.

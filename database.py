@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from database_migrations import migrate_customizations
+from database_migrations import ensure_column, migrate_customizations
 
 ROOT = Path(__file__).resolve().parent
 
@@ -145,13 +145,55 @@ class Database:
                     name TEXT PRIMARY KEY,
                     completed_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS complaints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    complaint_id TEXT NOT NULL UNIQUE,
+                    customer_chat_id TEXT NOT NULL,
+                    customer_phone TEXT NOT NULL DEFAULT '',
+                    order_id TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL,
+                    original_message TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    summary_source TEXT NOT NULL DEFAULT 'fallback',
+                    priority TEXT NOT NULL DEFAULT 'normal',
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    conversation_json TEXT NOT NULL DEFAULT '[]',
+                    owner_notification_status TEXT NOT NULL DEFAULT 'pending',
+                    owner_notification_attempts INTEGER NOT NULL DEFAULT 0,
+                    owner_notification_error TEXT NOT NULL DEFAULT '',
+                    resolution_notes TEXT NOT NULL DEFAULT '',
+                    resolution_notification_status TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS complaint_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    complaint_id TEXT NOT NULL REFERENCES complaints(complaint_id) ON DELETE CASCADE,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS business_action_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    entity TEXT NOT NULL DEFAULT '',
+                    before_json TEXT NOT NULL DEFAULT 'null',
+                    after_json TEXT NOT NULL DEFAULT 'null',
+                    created_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
                 CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders(status, created_at);
                 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
                 CREATE INDEX IF NOT EXISTS idx_orders_phone ON orders(customer_phone);
                 CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items(product_id);
                 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id, archived, available);
+                CREATE INDEX IF NOT EXISTS idx_complaints_status_priority ON complaints(status, priority, created_at);
+                CREATE INDEX IF NOT EXISTS idx_complaints_customer ON complaints(customer_phone, created_at);
+                CREATE INDEX IF NOT EXISTS idx_complaint_events_complaint ON complaint_events(complaint_id, created_at);
             """)
+            ensure_column(db, "complaints", "summary_source", "TEXT NOT NULL DEFAULT 'fallback'")
             db.execute(
                 "INSERT OR IGNORE INTO business_settings(setting_key, value_json, updated_at) VALUES (?, ?, ?)",
                 ("service_areas", json.dumps(["Dharan"]), utc_now()),
@@ -193,6 +235,54 @@ class Database:
                 INSERT INTO business_settings(setting_key, value_json, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(setting_key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
             """, (setting_key, json.dumps(value, ensure_ascii=False), utc_now()))
+
+    def set_shop_status(self, is_open, customer_message="", actor="owner"):
+        before = {
+            "is_open": bool(self.get_business_setting("shop_open", True)),
+            "customer_message": self.get_business_setting("shop_status_message", ""),
+        }
+        after = {"is_open": bool(is_open), "customer_message": str(customer_message or "").strip()[:300]}
+        if before != after:
+            now = utc_now()
+            with self.connection() as connection:
+                for key, value in (("shop_open", after["is_open"]), ("shop_status_message", after["customer_message"])):
+                    connection.execute("""
+                        INSERT INTO business_settings(setting_key, value_json, updated_at) VALUES (?, ?, ?)
+                        ON CONFLICT(setting_key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                    """, (key, json.dumps(value, ensure_ascii=False), now))
+                connection.execute(
+                    "INSERT INTO business_action_events(actor, action, entity, before_json, after_json, created_at) "
+                    "VALUES (?, 'shop_status_changed', 'shop', ?, ?, ?)",
+                    (str(actor)[:120], json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False), now),
+                )
+        return after
+
+    def log_business_action(self, actor, action, entity="", before=None, after=None):
+        with self.connection() as connection:
+            connection.execute(
+                "INSERT INTO business_action_events(actor, action, entity, before_json, after_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (str(actor)[:120], str(action)[:120], str(entity)[:160],
+                 json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False), utc_now()),
+            )
+
+    def list_business_action_events(self, limit=50):
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT actor, action, entity, before_json, after_json, created_at "
+                "FROM business_action_events ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 200)),),
+            ).fetchall()
+            events = []
+            for row in rows:
+                event = dict(row)
+                for field in ("before_json", "after_json"):
+                    try:
+                        event[field.removesuffix("_json")] = json.loads(event.pop(field))
+                    except json.JSONDecodeError:
+                        event[field.removesuffix("_json")] = None
+                events.append(event)
+            return events
 
     def _seed_test_menu(self, db):
         if db.execute("SELECT 1 FROM products LIMIT 1").fetchone():
@@ -504,6 +594,158 @@ class Database:
                 (value, phone, max(1, min(int(limit), 20))),
             ).fetchall()
         return [order for row in rows if (order := self.get_order(row["order_id"]))]
+
+    def create_complaint(self, customer_chat_id, customer_phone, category, original_message,
+                         summary, priority="normal", order_id="", conversation=None, summary_source="fallback"):
+        allowed_categories = {
+            "payment", "missing_order", "delay", "wrong_product", "missing_items",
+            "quality", "refund", "cancellation", "delivery", "service", "general",
+        }
+        category = str(category or "general").casefold()
+        priority = str(priority or "normal").casefold()
+        if category not in allowed_categories:
+            category = "general"
+        if priority not in {"normal", "high"}:
+            priority = "normal"
+        chat_id = str(customer_chat_id or "").strip()
+        message = str(original_message or "").strip()[:2000]
+        if not chat_id or not message:
+            raise ValueError("Customer WhatsApp and original message are required")
+        now = utc_now()
+        complaint_id = f"CMP-{uuid.uuid4().hex[:8].upper()}"
+        with self.connection() as connection:
+            connection.execute("""
+                INSERT INTO complaints (
+                    complaint_id, customer_chat_id, customer_phone, order_id, category,
+                    original_message, summary, summary_source, priority, status, conversation_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
+            """, (
+                complaint_id, chat_id, normalize_phone(customer_phone), str(order_id or "")[:80],
+                category, message, str(summary or message)[:1000],
+                "gemini" if summary_source == "gemini" else "fallback", priority,
+                json.dumps(conversation or [], ensure_ascii=False), now, now,
+            ))
+            connection.execute(
+                "INSERT INTO complaint_events(complaint_id, actor, action, details, created_at) VALUES (?, ?, 'created', ?, ?)",
+                (complaint_id, "customer", category, now),
+            )
+        return self.get_complaint(complaint_id)
+
+    def get_complaint(self, complaint_id):
+        with self.connection() as connection:
+            row = connection.execute("SELECT * FROM complaints WHERE complaint_id=?", (str(complaint_id),)).fetchone()
+            if not row:
+                return None
+            data = dict(row)
+            try:
+                data["conversation"] = json.loads(data.pop("conversation_json") or "[]")
+            except json.JSONDecodeError:
+                data["conversation"] = []
+            data["events"] = [dict(event) for event in connection.execute(
+                "SELECT actor, action, details, created_at FROM complaint_events WHERE complaint_id=? ORDER BY id",
+                (str(complaint_id),),
+            )]
+            return data
+
+    def list_complaints(self, status=None, priority=None):
+        clauses, params = [], []
+        if status:
+            clauses.append("status=?")
+            params.append(str(status).upper())
+        if priority:
+            clauses.append("priority=?")
+            params.append(str(priority).lower())
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connection() as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT complaint_id, customer_phone, order_id, category, summary, summary_source, priority, status, "
+                "owner_notification_status, owner_notification_attempts, owner_notification_error, "
+                "created_at, updated_at FROM complaints" + where + " ORDER BY "
+                "CASE priority WHEN 'high' THEN 0 ELSE 1 END, created_at DESC",
+                params,
+            )]
+
+    def complaint_summary(self):
+        with self.connection() as connection:
+            row = connection.execute("""
+                SELECT
+                    SUM(CASE WHEN status IN ('OPEN', 'OWNER_NOTIFIED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS active,
+                    SUM(CASE WHEN priority='high' AND status IN ('OPEN', 'OWNER_NOTIFIED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS high_priority,
+                    SUM(CASE WHEN status='OPEN' OR owner_notification_status IN ('pending', 'failed') THEN 1 ELSE 0 END) AS pending_owner,
+                    SUM(CASE WHEN owner_notification_status IN ('pending', 'failed') OR resolution_notification_status='failed' THEN 1 ELSE 0 END) AS failed_notifications,
+                    SUM(CASE WHEN status IN ('RESOLVED', 'CLOSED') THEN 1 ELSE 0 END) AS resolved
+                FROM complaints
+            """).fetchone()
+            return {key: int(row[key] or 0) for key in row.keys()}
+
+    def update_complaint(self, complaint_id, status=None, resolution_notes=None, actor="owner"):
+        allowed = {"OPEN", "OWNER_NOTIFIED", "IN_PROGRESS", "RESOLVED", "CLOSED"}
+        if status is not None and str(status).upper() not in allowed:
+            raise ValueError("Invalid complaint status")
+        assignments, params = ["updated_at=?"], [utc_now()]
+        if status is not None:
+            assignments.append("status=?")
+            params.append(str(status).upper())
+        if resolution_notes is not None:
+            assignments.append("resolution_notes=?")
+            params.append(str(resolution_notes).strip()[:2000])
+        params.append(str(complaint_id))
+        with self.connection() as connection:
+            before = connection.execute("SELECT status FROM complaints WHERE complaint_id=?", (str(complaint_id),)).fetchone()
+            if not before:
+                return None
+            changed = connection.execute(
+                "UPDATE complaints SET " + ", ".join(assignments) + " WHERE complaint_id=?", params
+            ).rowcount
+            if changed and (status is not None or resolution_notes is not None):
+                action = "status_changed" if status is not None and str(status).upper() != before["status"] else "notes_updated"
+                details = str(status).upper() if action == "status_changed" else str(resolution_notes or "")[:500]
+                connection.execute(
+                    "INSERT INTO complaint_events(complaint_id, actor, action, details, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (str(complaint_id), str(actor)[:40], action, details, utc_now()),
+                )
+        return self.get_complaint(complaint_id) if changed else None
+
+    def claim_complaint_notification(self, complaint_id, kind="owner"):
+        if kind not in {"owner", "resolution"}:
+            raise ValueError("Invalid complaint notification kind")
+        column = "owner_notification_status" if kind == "owner" else "resolution_notification_status"
+        with self.connection() as connection:
+            cursor = connection.execute(
+                f"UPDATE complaints SET {column}='sending', updated_at=?, "
+                "owner_notification_attempts=owner_notification_attempts+? "
+                f"WHERE complaint_id=? AND ({column} IN ('pending', 'failed', '') OR "
+                f"({column}='sending' AND julianday(updated_at) < julianday('now', '-5 minutes'))) ",
+                (utc_now(), 1 if kind == "owner" else 0, str(complaint_id)),
+            )
+            return cursor.rowcount == 1
+
+    def finish_complaint_notification(self, complaint_id, delivered, error="", kind="owner"):
+        if kind not in {"owner", "resolution"}:
+            raise ValueError("Invalid complaint notification kind")
+        column = "owner_notification_status" if kind == "owner" else "resolution_notification_status"
+        error_column = "owner_notification_error" if kind == "owner" else None
+        if error_column:
+            with self.connection() as connection:
+                connection.execute(
+                    f"UPDATE complaints SET {column}=?, {error_column}=?, updated_at=? WHERE complaint_id=?",
+                    ("sent" if delivered else "failed", "" if delivered else str(error)[:500], utc_now(), str(complaint_id)),
+                )
+                connection.execute(
+                    "INSERT INTO complaint_events(complaint_id, actor, action, details, created_at) VALUES (?, 'system', ?, ?, ?)",
+                    (str(complaint_id), f"{kind}_notification_" + ("sent" if delivered else "failed"), str(error)[:500], utc_now()),
+                )
+        else:
+            with self.connection() as connection:
+                connection.execute(
+                    f"UPDATE complaints SET {column}=?, updated_at=? WHERE complaint_id=?",
+                    ("sent" if delivered else "failed", utc_now(), str(complaint_id)),
+                )
+                connection.execute(
+                    "INSERT INTO complaint_events(complaint_id, actor, action, details, created_at) VALUES (?, 'system', ?, ?, ?)",
+                    (str(complaint_id), f"{kind}_notification_" + ("sent" if delivered else "failed"), str(error)[:500], utc_now()),
+                )
 
     def mark_notification_sent(self, order_id, sent):
         with self.connection() as db:
