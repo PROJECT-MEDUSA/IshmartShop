@@ -539,8 +539,8 @@ class Database:
             general_note = "; ".join(dict.fromkeys(note for note in general_notes if note))[:1000]
             cursor = db.execute("""
                                 INSERT INTO orders(order_id, customer_id, customer_phone, customer_name, customer_chat_id, status, total, fulfillment, address,
-                                   special_instructions, general_note, confirmation_key, created_at, updated_at)
-                                VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?)
+                                              special_instructions, general_note, confirmation_key, notification_pending, created_at, updated_at)
+                                          VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, 1, ?, ?)
             """, (customer_id, phone, customer_name, getattr(cart, "customer_chat_id", ""),
                 cart.delivery, cart.address,
                                     getattr(cart, "special_instructions", ""), general_note,
@@ -876,9 +876,23 @@ class Database:
                     (str(complaint_id), f"{kind}_notification_" + ("sent" if delivered else "failed"), str(error)[:500], utc_now()),
                 )
 
-    def mark_notification_sent(self, order_id, sent):
+    def mark_notification_sent(self, order_id, sent, error=""):
         with self.connection() as db:
-            db.execute("UPDATE orders SET notification_sent=?, updated_at=? WHERE order_id=?", (int(bool(sent)), utc_now(), order_id))
+            db.execute(
+                "UPDATE orders SET notification_sent=?, notification_pending=?, "
+                "notification_error=?, updated_at=? WHERE order_id=?",
+                (int(bool(sent)), int(not sent), "" if sent else str(error or "WAHA did not confirm delivery")[:500], utc_now(), order_id),
+            )
+
+    def claim_new_order_notification(self, order_id):
+        with self.connection() as db:
+            cursor = db.execute(
+                "UPDATE orders SET notification_error='sending', notification_attempts=notification_attempts+1, updated_at=? "
+                "WHERE order_id=? AND notification_sent=0 AND (notification_error!='sending' "
+                "OR julianday(updated_at)<julianday('now','-5 minutes'))",
+                (utc_now(), order_id),
+            )
+            return cursor.rowcount == 1
 
     def claim_webhook(self, event_key):
         with self.connection() as db:

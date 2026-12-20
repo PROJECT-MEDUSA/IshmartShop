@@ -1184,6 +1184,12 @@
                     const notificationKind =
                         order.status === "accepted" ? "acceptance" : order.status === "rejected" ? "rejection" : "";
                     const notificationStatus = notificationKind ? order[`${notificationKind}_notification_status`] : "";
+                    const ownerAlertStatus = order.notification_sent
+                        ? "sent"
+                        : order.notification_error === "sending"
+                          ? "sending"
+                          : "pending / failed";
+                    const ownerAlertBlock = `<div class="detail-block"><div class="detail-label">Shopkeeper new-order alert</div><div class="detail-value">${esc(ownerAlertStatus)}${order.notification_error && order.notification_error !== "sending" ? ` · ${esc(order.notification_error)}` : ""}</div>${!order.notification_sent ? '<button class="btn secondary" id="retryOwnerOrderNotification">Retry shop alert</button>' : ""}</div>`;
                     const body = `<div class="detail-grid"><div><div class="detail-label">Order</div><div class="detail-value">${esc(order.order_id)}</div></div><div><div class="detail-label">Status</div><div class="detail-value"><span class="badge ${esc(order.status)}">${esc(order.status)}</span></div></div><div><div class="detail-label">Customer</div><div class="detail-value">${esc(order.customer_name || "Customer")}</div></div><div><div class="detail-label">WhatsApp</div><div class="detail-value">${esc(order.customer_phone || "—")}</div></div><div><div class="detail-label">Fulfillment</div><div class="detail-value">${esc(order.fulfillment || "—")}</div></div><div><div class="detail-label">Created</div><div class="detail-value">${dateTime(order.created_at)}</div></div><div><div class="detail-label">Address</div><div class="detail-value">${esc(order.address || "—")}</div></div><div><div class="detail-label">Total</div><div class="detail-value">${money(order.total)}</div></div></div><div class="detail-block"><div class="detail-label">Items and customizations</div><div class="detail-items">${items || '<div class="empty">No item details available.</div>'}</div></div>${order.rejection_reason ? `<div class="detail-block"><div class="detail-label">Rejection reason</div><div class="detail-value">${esc(order.rejection_reason)}</div></div>` : ""}${order.accepted_by ? `<div class="detail-block"><div class="detail-label">Accepted by</div><div class="detail-value">${esc(order.accepted_by)}</div></div>` : ""}${order.rejected_by ? `<div class="detail-block"><div class="detail-label">Rejected by</div><div class="detail-value">${esc(order.rejected_by)}</div></div>` : ""}${notificationKind ? `<div class="detail-block"><div class="detail-label">Customer notification</div><div class="detail-value">${esc(notificationStatus || "not sent")}${order[`${notificationKind}_notification_error`] ? ` · ${esc(order[`${notificationKind}_notification_error`])}` : ""}</div>${notificationStatus === "failed" ? '<button class="btn secondary" id="retryOrderNotification">Retry notification</button>' : ""}</div>` : ""}${order.special_instructions ? `<div class="detail-block"><div class="detail-label">Special instructions</div><div class="detail-value">${esc(order.special_instructions)}</div></div>` : ""}${order.general_note ? `<div class="detail-block"><div class="detail-label">Customer note</div><div class="detail-value">${esc(order.general_note)}</div></div>` : ""}${history ? `<div class="detail-block"><div class="detail-label">Status history</div>${history}</div>` : ""}${order.status !== "rejected" ? '<div class="detail-block"><label class="detail-label" for="nextOrderStatus">Update status</label><div style="display:flex;gap:8px"><select id="nextOrderStatus"><option>preparing</option><option>ready</option><option>out_for_delivery</option><option>delivered</option><option>completed</option><option>cancelled</option></select><button class="btn secondary" id="saveOrderStatus">Update</button></div></div>' : ""}`;
                     const actions =
                         order.status === "pending"
@@ -1208,6 +1214,20 @@
                                 body: "{}",
                             });
                             toast("Notification retry finished");
+                            await openOrder(order.order_id);
+                        } catch (error) {
+                            toast(error.message);
+                            event.currentTarget.disabled = false;
+                        }
+                    });
+                    $("#retryOwnerOrderNotification")?.addEventListener("click", async event => {
+                        event.currentTarget.disabled = true;
+                        try {
+                            await api(`/api/orders/${encodeURIComponent(order.order_id)}/notifications/retry`, {
+                                method: "POST",
+                                body: JSON.stringify({ kind: "owner" }),
+                            });
+                            toast("Shop alert retry finished");
                             await openOrder(order.order_id);
                         } catch (error) {
                             toast(error.message);
@@ -1731,7 +1751,7 @@
                 state.complaints = rows;
                 const root = $("#complaintsTable");
                 root.innerHTML = rows.length
-                    ? `<table><thead><tr><th>Priority</th><th>Complaint</th><th>Customer</th><th>Order</th><th>Status</th><th>Owner alert</th><th>Opened</th></tr></thead><tbody>${rows.map(row => `<tr data-complaint="${esc(row.complaint_id)}"><td><span class="badge ${row.priority === "high" ? "rejected" : "pending"}">${esc(row.priority.toUpperCase())}</span></td><td><strong>${esc(row.category.replaceAll("_", " "))}</strong><div class="subtle">${esc(row.summary)}</div></td><td>${esc(row.customer_phone || "—")}</td><td>${esc(row.order_id || "—")}</td><td><span class="badge">${esc(row.status)}</span></td><td>${esc(row.owner_notification_status)}${row.owner_notification_status === "failed" ? ` · ${esc(row.owner_notification_error)}` : ""}</td><td>${dateTime(row.created_at)}</td></tr>`).join("")}</tbody></table>`
+                    ? `<table><thead><tr><th>Priority</th><th>Complaint</th>Customer</th><th>Order</th><th>Status</th><th>Owner alert</th><th>Opened</th></tr></thead><tbody>${rows.map(row => `<tr data-complaint="${esc(row.complaint_id)}"><td><span class="badge ${row.priority === "high" ? "rejected" : "pending"}">${esc(row.priority.toUpperCase())}</span></td><td><strong>${esc(row.category.replaceAll("_", " "))}</strong><div class="subtle">${esc(row.summary)}</div></td><td>${esc(row.customer_phone || "—")}</td><td>${esc(row.order_id || "—")}</td><td><span class="badge">${esc(row.status)}</span></td><td>${esc(row.owner_notification_status)}${row.owner_notification_status === "failed" ? ` · ${esc(row.owner_notification_error)}` : ""}</td><td>${dateTime(row.created_at)}</td></tr>`).join("")}</tbody></table>`
                     : '<div class="empty">No complaints match these filters.</div>';
                 clearLoading(root);
                 $$("[data-complaint]", root).forEach(row =>

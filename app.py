@@ -412,6 +412,50 @@ async def send_text(chat_id: str, text: str):
         return False
 
 
+def owner_notification_destinations():
+    destinations = [
+        str(chat_id).strip()
+        for chat_id in owner_chat_ids()
+        if str(chat_id).strip().endswith(("@c.us", "@lid"))
+    ]
+    owner_phone = normalize_nepal_phone(SHOP_OWNER_PHONE)
+    if owner_phone:
+        destinations.append(owner_phone + "@c.us")
+    return list(dict.fromkeys(destinations))
+
+
+async def _notify_new_order_owner(order_id):
+    order = db.get_order(order_id)
+    if not order:
+        return False
+    if order.get("notification_sent"):
+        return True
+    if not db.claim_new_order_notification(order_id):
+        return False
+
+    destinations = owner_notification_destinations()
+    delivered = False
+    error = (
+        "No shopkeeper WhatsApp destination configured; pair an owner chat or configure SHOP_OWNER_PHONE"
+        if not destinations
+        else "WAHA_SESSION is not configured"
+        if not WAHA_SESSION
+        else "WAHA did not confirm delivery"
+    )
+    message = format_owner_notification(order)
+    for destination in destinations:
+        try:
+            if await send_text(destination, message):
+                delivered = True
+                error = ""
+                break
+            error = "WAHA did not confirm delivery"
+        except Exception as exc:
+            error = f"WAHA send failed: {type(exc).__name__}"
+    db.mark_notification_sent(order_id, delivered, error)
+    return delivered
+
+
 COMPLAINT_PATTERNS = (
     ("payment", r"\b(paid|payment (?:failed|missing|deducted|not received|issue|problem)|sent (?:the )?money (?:but|and)|charged (?:but|twice)|debit(?:ed)? but)\b|पैसा (?:तिरे|पठाए) (?:तर|तरै)|पेमेन्ट (?:कट्यो|आएन)"),
     ("missing_order", r"\b(order (?:is )?(?:missing|not arrived|hasn.t arrived|never came)|haven.t received (?:my )?order)\b|mero order (?:aako chaina|aayena|bhetiyena)|अर्डर आएको छैन"),
@@ -1013,18 +1057,13 @@ async def _handle_message(chat_id: str, text: str, customer_name: str, path_trac
             cart.pending_question = ""
             cart.awaiting_confirmation = False
 
-            destinations = list(dict.fromkeys(owner_chat_ids()))
-            owner_phone = normalize_nepal_phone(SHOP_OWNER_PHONE)
-            if owner_phone:
-                destinations.append(owner_phone + "@c.us")
+            alert_sent = await _notify_new_order_owner(order["order_id"])
 
-            alert_sent = False
-            for owner_chat_id in destinations:
-                sent = await send_text(owner_chat_id, format_owner_notification(order))
-                alert_sent = alert_sent or sent
-            db.mark_notification_sent(order["order_id"], alert_sent)
-
-            suffix = "" if alert_sent else " Owner notification is not configured or could not be sent."
+            suffix = (
+                " Shop owner lai order alert pathaisakeko chhau."
+                if alert_sent
+                else " Order pending cha, tara shop owner lai alert pugena. Admin order details bata retry garnu parchha."
+            )
             answer = (
                 f"Order receive bhayo ra shop le confirm garna parkhairaheko cha. "
                 f"Order ID: {order['order_id']}. Shop accept or reject garda hami yahi message garnechhau."
@@ -1292,6 +1331,6 @@ async def _apply_order_status(order_id, status, rejection_reason="", admin_ident
 
 app.include_router(create_admin_router(
     lambda: db, _apply_order_status, _deliver_order_notification,
-    _notify_complaint_owner, _notify_complaint_customer, login_attempts,
+    _notify_complaint_owner, _notify_complaint_customer, _notify_new_order_owner, login_attempts,
     lambda token: verify_session_token(token),
 ))

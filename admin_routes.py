@@ -20,7 +20,7 @@ class _DatabaseProxy:
 
 
 def create_admin_router(database, apply_order_status, deliver_order_notification, notify_complaint_owner,
-                        notify_complaint_customer, login_attempts, verify_session_token):
+                        notify_complaint_customer, notify_new_order_owner, login_attempts, verify_session_token):
     database = _DatabaseProxy(database)
     router = APIRouter()
 
@@ -236,9 +236,14 @@ def create_admin_router(database, apply_order_status, deliver_order_notification
         order = database.get_order(order_id)
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
+        payload = await request.json()
+        requested_kind = str(payload.get("kind", "")).casefold()
+        if requested_kind == "owner" or (not requested_kind and order.get("status") not in {"accepted", "rejected"}):
+            await notify_new_order_owner(order_id)
+            return database.get_order(order_id)
         kind = "acceptance" if order.get("status") == "accepted" else "rejection" if order.get("status") == "rejected" else ""
         if not kind:
-            raise HTTPException(status_code=409, detail="Only accepted or rejected orders have customer notifications")
+            raise HTTPException(status_code=409, detail="This order has no customer status notification to retry")
         await deliver_order_notification(order, kind)
         return database.get_order(order_id)
 
