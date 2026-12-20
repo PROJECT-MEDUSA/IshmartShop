@@ -7,6 +7,38 @@ def ensure_column(connection, table, column, definition):
         connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def migrate_support_requests(connection):
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS support_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT NOT NULL,
+            customer_key TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL
+                , notification_status TEXT NOT NULL DEFAULT 'pending',
+                notified_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_support_requests_chat_created
+            ON support_requests(chat_id, created_at);
+        CREATE TABLE IF NOT EXISTS ai_call_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_key TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_call_events_customer_created
+            ON ai_call_events(customer_key, created_at);
+        CREATE INDEX IF NOT EXISTS idx_ai_call_events_created
+            ON ai_call_events(created_at);
+    """)
+    ensure_column(connection, "support_requests", "customer_key", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(connection, "support_requests", "notification_status", "TEXT NOT NULL DEFAULT 'pending'")
+    ensure_column(connection, "support_requests", "notified_at", "TEXT")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_support_requests_customer_created "
+        "ON support_requests(customer_key, created_at)"
+    )
+
+
 def migrate_customizations(connection, utc_now=None):
     if utc_now is None:
         utc_now = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")

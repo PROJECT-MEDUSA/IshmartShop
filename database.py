@@ -4,9 +4,9 @@ import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from database_migrations import ensure_column, migrate_customizations
+from database_migrations import ensure_column, migrate_customizations, migrate_support_requests
 
 ROOT = Path(__file__).resolve().parent
 
@@ -136,6 +136,13 @@ class Database:
                     state_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS customer_profiles (
+                    customer_key TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    contact_phone TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS business_settings (
                     setting_key TEXT PRIMARY KEY,
                     value_json TEXT NOT NULL,
@@ -200,6 +207,7 @@ class Database:
             )
             self._seed_test_menu(db)
             self._migrate_legacy_orders(db)
+            migrate_support_requests(db)
             migrate_customizations(db, utc_now)  # Run custom migrations
 
     def load_customer_cart(self, customer_key):
@@ -218,6 +226,37 @@ class Database:
                 INSERT INTO customer_carts(customer_key, state_json, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(customer_key) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at
             """, (str(customer_key), json.dumps(state, ensure_ascii=False), utc_now()))
+
+    def get_customer_profile(self, customer_key):
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT customer_key, name, contact_phone, location, updated_at "
+                "FROM customer_profiles WHERE customer_key=?",
+                (str(customer_key),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def save_customer_profile(self, customer_key, name=None, contact_phone=None, location=None):
+        key = str(customer_key or "").strip()
+        if not key:
+            raise ValueError("Customer identity is required")
+        existing = self.get_customer_profile(key) or {"name": "", "contact_phone": "", "location": ""}
+        values = {
+            "name": existing["name"] if name is None else str(name).strip()[:120],
+            "contact_phone": existing["contact_phone"] if contact_phone is None else normalize_phone(contact_phone),
+            "location": existing["location"] if location is None else str(location).strip()[:500],
+        }
+        with self.connection() as connection:
+            connection.execute("""
+                INSERT INTO customer_profiles(customer_key, name, contact_phone, location, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(customer_key) DO UPDATE SET
+                    name=excluded.name,
+                    contact_phone=excluded.contact_phone,
+                    location=excluded.location,
+                    updated_at=excluded.updated_at
+            """, (key, values["name"], values["contact_phone"], values["location"], utc_now()))
+        return self.get_customer_profile(key)
 
     def get_business_setting(self, setting_key, default=None):
         with self.connection() as db:
@@ -587,13 +626,103 @@ class Database:
 
     def list_customer_orders(self, chat_id, limit=10):
         value = str(chat_id or "").strip()
-        phone = normalize_phone(value.split("@", 1)[0])
+        phone = "" if value.endswith("@lid") else normalize_phone(value.split("@", 1)[0])
         with self.connection() as connection:
-            rows = connection.execute(
-                "SELECT order_id FROM orders WHERE customer_chat_id=? OR customer_phone=? ORDER BY created_at DESC LIMIT ?",
-                (value, phone, max(1, min(int(limit), 20))),
-            ).fetchall()
+            if phone:
+                rows = connection.execute(
+                    "SELECT order_id FROM orders WHERE customer_chat_id=? OR customer_phone=? ORDER BY created_at DESC LIMIT ?",
+                    (value, phone, max(1, min(int(limit), 20))),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT order_id FROM orders WHERE customer_chat_id=? ORDER BY created_at DESC LIMIT ?",
+                    (value, max(1, min(int(limit), 20))),
+                ).fetchall()
         return [order for row in rows if (order := self.get_order(row["order_id"]))]
+
+    def create_support_request(self, chat_id, message, now=None, customer_key=None):
+        chat_id = str(chat_id or "").strip()
+        customer_key = str(customer_key or chat_id).strip()
+        message = str(message or "").strip()[:300]
+        if not chat_id or not customer_key or not message:
+            raise ValueError("Customer chat and support message are required")
+        created_at = now or utc_now()
+        cutoff = (datetime.fromisoformat(created_at) - timedelta(minutes=10)).isoformat(timespec="seconds")
+        with self.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            recent = connection.execute(
+                "SELECT notification_status FROM support_requests WHERE customer_key=? AND "
+                "((notification_status='sending' AND created_at>=?) OR "
+                "(notification_status='sent' AND notified_at>=?)) ORDER BY id DESC LIMIT 1",
+                (customer_key, cutoff, cutoff),
+            ).fetchone()
+            cursor = connection.execute(
+                "INSERT INTO support_requests(chat_id, customer_key, message, created_at, notification_status) VALUES (?, ?, ?, ?, ?)",
+                (chat_id, customer_key, message, created_at, "rate_limited" if recent else "sending"),
+            )
+            return {
+                "id": cursor.lastrowid,
+                "should_notify": recent is None,
+                "already_notified": bool(recent and recent["notification_status"] == "sent"),
+                "created_at": created_at,
+            }
+
+    def finish_support_request(self, request_id, delivered, now=None):
+        timestamp = now or utc_now()
+        with self.connection() as connection:
+            connection.execute(
+                "UPDATE support_requests SET notification_status=?, notified_at=? WHERE id=? AND notification_status='sending'",
+                ("sent" if delivered else "failed", timestamp if delivered else None, int(request_id)),
+            )
+
+    def support_request_count(self, chat_id):
+        with self.connection() as connection:
+            return connection.execute(
+                "SELECT COUNT(*) FROM support_requests WHERE chat_id=?", (str(chat_id),)
+            ).fetchone()[0]
+
+    def claim_ai_call(self, customer_key, daily_limit=300, now=None):
+        customer_key = str(customer_key or "").strip()
+        if not customer_key or int(daily_limit) <= 0:
+            return False
+        timestamp = now or utc_now()
+        instant = datetime.fromisoformat(timestamp)
+        hour_cutoff = (instant - timedelta(hours=1)).isoformat(timespec="seconds")
+        day_start = instant.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        with self.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            per_customer = connection.execute(
+                "SELECT COUNT(*) FROM ai_call_events WHERE customer_key=? AND created_at>=?",
+                (customer_key, hour_cutoff),
+            ).fetchone()[0]
+            daily_total = connection.execute(
+                "SELECT COUNT(*) FROM ai_call_events WHERE created_at>=?",
+                (day_start,),
+            ).fetchone()[0]
+            if per_customer >= 20 or daily_total >= int(daily_limit):
+                return False
+            connection.execute(
+                "INSERT INTO ai_call_events(customer_key, created_at) VALUES (?, ?)",
+                (customer_key, timestamp),
+            )
+            connection.execute("DELETE FROM ai_call_events WHERE created_at<?", ((instant - timedelta(days=2)).isoformat(timespec="seconds"),))
+            return True
+
+    def recommended_products(self, limit=4):
+        products = [item for item in self.list_products(include_archived=False) if item["available"] and not item["archived"]]
+        if not products:
+            return []
+        with self.connection() as connection:
+            rows = connection.execute("""
+                SELECT oi.product_name, SUM(oi.quantity) AS quantity
+                FROM order_items oi JOIN orders o ON o.id=oi.order_id
+                WHERE o.created_at >= datetime('now', '-30 days')
+                    AND o.status NOT IN ('rejected', 'cancelled')
+                GROUP BY oi.product_name ORDER BY quantity DESC, oi.product_name
+            """).fetchall()
+        rank = {row["product_name"]: index for index, row in enumerate(rows)}
+        products.sort(key=lambda product: (rank.get(product["name"], len(rank)), product["name"].casefold()))
+        return products[:max(0, min(int(limit), 4))]
 
     def create_complaint(self, customer_chat_id, customer_phone, category, original_message,
                          summary, priority="normal", order_id="", conversation=None, summary_source="fallback"):

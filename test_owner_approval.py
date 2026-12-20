@@ -361,7 +361,7 @@ def test_incoming_debug_line_masks_chat_id_and_message(owner_db, monkeypatch, ca
     run("/owner test-long-owner-secret", chat)
 
     output = capsys.readouterr().out.strip().splitlines()
-    assert output == ["sender=1234@lid is_owner=True reason=paired"]
+    assert output == ["message path=rules sender=1234@lid"]
 
 
 def test_customer_sending_1_during_quantity_question(owner_db, monkeypatch):

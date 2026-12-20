@@ -154,7 +154,7 @@ def test_app_persists_bounded_user_and_assistant_context(repository, monkeypatch
 
     def fake_planner(_text, cart):
         seen_history.append(list(cart.conversation_history))
-        return {"intent": "small_talk", "operations": [], "reply": "Huncha hajur.", "clarification": ""}
+        return {"intent": "reply", "items": [], "operations": [], "reply": "Huncha hajur.", "needs_owner": False, "suggested_items": []}
 
     monkeypatch.setattr(app_module, "ask_ai", fake_planner)
     chat = "9800000094@c.us"
@@ -173,9 +173,9 @@ def test_app_persists_bounded_user_and_assistant_context(repository, monkeypatch
 def test_ask_ai_sends_a_live_menu_prompt_when_configured(repository, monkeypatch):
     class FakeModels:
         def generate_content(self, model, contents, config):
-            assert "Live available menu:" in contents
+            assert "Live menu and prices:" in contents
             assert "Chicken Momo" in contents
-            return Mock(text='{"intent":"reply","operations":[],"reply":"Namaste","clarification":""}')
+            return Mock(text='{"intent":"reply","items":[],"operations":[],"reply":"Namaste","needs_owner":false,"suggested_items":[],"clarification":""}')
 
     class FakeClient:
         models = FakeModels()
@@ -187,13 +187,13 @@ def test_ask_ai_sends_a_live_menu_prompt_when_configured(repository, monkeypatch
     assert result["reply"] == "Namaste"
 
 
-def test_conversation_history_is_bounded_to_six_recent_turn_pairs():
+def test_conversation_history_is_bounded_to_six_messages():
     cart = Cart()
     for number in range(20):
         cart.remember("user", f"customer {number}")
         cart.remember("assistant", f"reply {number}")
-    assert len(cart.conversation_history) == 12
-    assert cart.conversation_history[0]["text"] == "customer 14"
+    assert len(cart.conversation_history) == 6
+    assert cart.conversation_history[0]["text"] == "customer 17"
     assert cart.conversation_history[-1]["text"] == "reply 19"
 
 def test_order_status_and_repeat_order_operations(repository):

@@ -25,9 +25,14 @@ from commerce import (
     Cart,
     _verified_sender_phone,
     apply_conversation_plan,
+    classify_customer_intent,
+    classify_support_intent,
+    customer_identity,
     format_owner_notification,
     normalize_nepal_phone,
     process_customer_message,
+    current_products,
+    menu_text,
 )
 from admin_routes import create_admin_router
 from database import db
@@ -55,7 +60,18 @@ CONVERSATION_PLAN_SCHEMA = {
     "properties": {
         "intent": {
             "type": "STRING",
-            "enum": ["greeting", "small_talk", "menu", "availability", "add", "set_quantity", "remove", "replace", "exclude", "order_all", "undo", "clear", "cart", "total", "checkout", "customize", "note", "order_status", "complaint", "clarify", "reply", "unknown"],
+            "enum": ["greeting", "small_talk", "menu", "availability", "add", "set_quantity", "remove", "replace", "exclude", "order_all", "undo", "clear", "cart", "total", "checkout", "customize", "note", "order_status", "repeat_order", "complaint", "clarify", "reply", "unknown"],
+        },
+        "items": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "product": {"type": "STRING"},
+                    "quantity": {"type": "INTEGER", "nullable": True},
+                },
+                "required": ["product", "quantity"],
+            },
         },
         "operations": {
             "type": "ARRAY",
@@ -73,6 +89,8 @@ CONVERSATION_PLAN_SCHEMA = {
         },
         "reply": {"type": "STRING"},
         "clarification": {"type": "STRING"},
+        "needs_owner": {"type": "BOOLEAN"},
+        "suggested_items": {"type": "ARRAY", "items": {"type": "STRING"}},
         "complaint_category": {
             "type": "STRING",
             "enum": ["payment", "missing_order", "delay", "wrong_product", "missing_items", "quality", "refund", "cancellation", "delivery", "service", "general"],
@@ -81,7 +99,7 @@ CONVERSATION_PLAN_SCHEMA = {
         "complaint_summary": {"type": "STRING"},
         "related_order_id": {"type": "STRING"},
     },
-    "required": ["intent", "operations", "reply", "clarification", "complaint_category", "complaint_priority", "complaint_summary", "related_order_id"],
+    "required": ["intent", "items", "operations", "reply", "needs_owner", "suggested_items", "clarification", "complaint_category", "complaint_priority", "complaint_summary", "related_order_id"],
 }
 
 
@@ -89,7 +107,7 @@ def ask_ai(text: str, cart: Cart) -> dict:
     if client is None:
         return {"intent": "unknown"}
 
-    history = cart.conversation_history[-12:]
+    history = cart.conversation_history[-6:]
     products = db.list_products(include_archived=False)
     menu = [{"name": product["name"], "aliases": product.get("aliases", []), "price": product["price"], "available": bool(product.get("available"))} for product in products]
     options = db.list_customizations(include_unavailable=False) if hasattr(db, "list_customizations") else []
@@ -100,48 +118,36 @@ def ask_ai(text: str, cart: Cart) -> dict:
          "items": [{"name": item.get("name") or item.get("product_name"), "quantity": item.get("quantity")} for item in order.get("items", [])]}
         for order in recent_orders
     ]
-    business_context = {
-        "service_areas": db.get_business_setting("service_areas", ["Dharan"]),
-        "shop_open": db.get_business_setting("shop_open", None),
-        "shop_status_message": db.get_business_setting("shop_status_message", ""),
-        "customer_policies": db.get_business_setting("customer_policies", {}),
-    }
+    live_menu = menu_text(db)
+    cart_summary = cart.summary(database=db)
     prompt = f"""
-You interpret a customer's conversation with IshmartShop. Return JSON matching the supplied schema.
-Understand English, Nepali, Romanized Nepali, mixed language, informal speech, typos, short replies,
-corrections, exclusions, and references to prior turns. Interpret intent in context, not by isolated
-keywords. The conversation messages are ordered oldest to newest; the last entry is the current message.
+You are IshmartShop, a friendly Nepali shopkeeper's assistant. Return JSON matching the supplied schema.
+Understand context, informal language, spelling mistakes, English, Romanized Nepali and Devanagari.
+Reply in the customer's own language and script. Keep conversational replies to at most 3 short sentences
+and gently steer toward the menu without pressuring a customer who has a problem.
 
-Plan rules:
-- Propose operations only. Python validates the live menu, quantities, availability and all mutations.
-- Product labels in operations should be copied from the live catalog's canonical name. Never invent products or prices.
-- Use set_quantity when correcting/replacing a quantity; do not add a correction on top of the old quantity.
-- For an omitted quantity, set quantity to null so Python asks only for that missing value.
-- Use replace with product=new canonical name, target=old canonical name, and quantity if stated.
-- For "all except" requests, emit exclude operations first, then order_all. Never include excluded items.
-- Use add_extra only when the exact extra is in configured_addons. Put unconfigured preferences in a note operation.
-- Do not claim an operation happened, an order was placed, a price, or policy unless the backend context provides it.
-- Recognize complaints, emotional distress, payment uncertainty, delays, missing/wrong/damaged items, refunds, delivery/staff issues, and cancellation requests in context and in English, Nepali, or Romanized Nepali.
-- For complaints, set intent=complaint, choose one complaint_category, use high priority for safety/quality, payment loss, long delay, or strongly distressed customers, and provide a concise factual summary.
-- related_order_id must be copied exactly from this sender's recent orders, or empty. Never infer or invent an order ID.
-- Never claim payment is verified, an order is delivered, a refund is approved, or the owner has been contacted. Python records the complaint and reports the actual notification result.
-- A cancellation request is not permission to clear the draft cart or update an order. Record it for owner review.
-- Use business_context for shop-open status, delivery areas, and configured policies; if the shop is closed, do not imply that a new order can be accepted.
-- For unsupported shop information, leave reply empty and ask one concise clarification rather than inventing.
-- Keep reply and clarification natural and brief. Empty operations are appropriate for questions and conversation.
+For item requests, propose only canonical available product names from the live menu. Python validates
+all items and applies cart changes. Use set_quantity for corrections, not an additional add. Return a
+null quantity when it is genuinely missing. Put structured cart mutations in operations; items is a
+compatibility list for simple add/set_quantity/remove plans.
 
-Recent conversation: {json.dumps(history, ensure_ascii=False)}
+For general questions, small talk, recommendations and replies use intent=reply and a natural reply.
+Set needs_owner=true for anything not stated in the context, including opening hours, ingredients,
+allergens, discounts, delivery time, and special requests. Suggested items must be exact live menu names.
+Never state a price not shown on the menu; never state totals; never say an order is placed, confirmed,
+accepted, ready, or on the way; never mention payments, refunds, or delivery times; never recommend an
+item absent from the menu. Do not invent business policies or facts. For a complaint, use intent=complaint
+and provide a factual short summary; Python handles the owner handoff and writes the customer response.
+
+Shop name: IshmartShop
+Delivery area: Dharan only. Fulfillment: pickup or delivery.
+Live menu and prices:
+{live_menu}
+Current cart summary and workflow state: {cart_summary}; state={cart.state}; pending_question={cart.pending_question or 'none'}
+Conversation history, oldest to newest: {json.dumps(history, ensure_ascii=False)}
 Current message: {text}
-Cart: {json.dumps(cart.items, ensure_ascii=False)}
-Excluded products: {json.dumps(cart.excluded_products, ensure_ascii=False)}
-Pending question: {cart.pending_question or 'none'}
-Last selected item: {cart.last_item or 'none'}
-Customer details: name={cart.customer_name!r}, contact={cart.customer_phone!r}, address={cart.address!r}
-Cart notes: general={cart.general_note!r}, special={cart.special_instructions!r}
+Recent orders for this customer: {json.dumps(order_context, ensure_ascii=False)}
 Configured paid add-ons: {json.dumps(configured_addons, ensure_ascii=False)}
-This sender's recent orders: {json.dumps(order_context, ensure_ascii=False)}
-Live available menu: {json.dumps(menu, ensure_ascii=False)}
-Business context: {json.dumps(business_context, ensure_ascii=False)}
 """
     try:
         response = client.models.generate_content(
@@ -155,8 +161,233 @@ Business context: {json.dumps(business_context, ensure_ascii=False)}
         )
         return json.loads(response.text or "{}")
     except Exception as error:
-        print("AI error:", error)
+        print("AI request failed:", type(error).__name__)
         return {"intent": "unknown"}
+
+
+def reply_language(text):
+    value = str(text or "")
+    if not value.isascii():
+        return "ne"
+    words = set(re.findall(r"[a-z']+", value.casefold()))
+    english_words = {"the", "is", "my", "me", "i", "want", "what", "where", "order", "please", "recommend", "paid", "get", "something"}
+    nepali_markers = {"cha", "chha", "deu", "dinus", "ho", "huncha", "ko", "ma", "ra", "lai", "hajur", "k"}
+    return "en" if len(words & english_words) >= 2 and not words.intersection(nepali_markers) else "ne"
+
+
+def validate_ai_reply(plan, products=None):
+    if not isinstance(plan, dict):
+        return False
+    reply = str(plan.get("reply") or "").strip()
+    if not reply or len(reply) > 400:
+        return False
+    available = products if products is not None else current_products(db)
+    product_names = {str(product["name"]).casefold() for product in available if product.get("available", True) and not product.get("archived", False)}
+    suggested = plan.get("suggested_items", [])
+    if not isinstance(suggested, list) or any(str(name).casefold() not in product_names for name in suggested):
+        return False
+
+    forbidden_claims = (
+        r"\border\b.{0,45}\b(?:(?:has been|is|was)\s+)?(?:placed|confirmed|accepted|ready|on the way)\b",
+        r"\b(?:refund|paid|payment|discount|free delivery)\b",
+        r"\b(?:arrive|delivery)\s+in\b",
+        r"\btotal\b",
+    )
+    if any(re.search(pattern, reply, re.I) for pattern in forbidden_claims):
+        return False
+    if re.search(r"(?:https?://|www\.)\S+|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", reply, re.I):
+        return False
+    if re.search(r"(?<!\w)\+?\d[\d ()-]{6,}\d(?!\w)", reply):
+        return False
+
+    prices = {int(product["price"]) for product in available if product.get("available", True) and not product.get("archived", False)}
+    amount_pattern = r"(?:\b(?:rs\.?|npr)\s*|रु\.?\s*)(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s*(?:rs\.?|npr|रु\.?)"
+    for match in re.finditer(amount_pattern, reply, re.I):
+        try:
+            amount_text = (match.group(1) or match.group(2)).replace(",", "")
+            if "." in amount_text and amount_text.split(".", 1)[1] not in {"0", "00"}:
+                return False
+            amount = int(amount_text.split(".", 1)[0])
+        except ValueError:
+            return False
+        if amount not in prices:
+            return False
+    return True
+
+
+def _daily_gemini_limit():
+    try:
+        return max(0, int(os.getenv("GEMINI_DAILY_LIMIT", "300")))
+    except (TypeError, ValueError):
+        return 300
+
+
+def _code_reply(english, nepali, language):
+    return english if language == "en" else nepali
+
+
+def _format_latest_order(order, language):
+    status_text = {
+        "pending": ("waiting for the shop to confirm", "shop le confirm garna parkhirahanu bhayeko cha"),
+        "accepted": ("accepted by the shop", "shop le accept garisakeko cha"),
+        "preparing": ("being prepared", "prepare hudai cha"),
+        "ready": ("ready", "ready bhaisakyo"),
+        "out_for_delivery": ("out for delivery", "delivery ko lagi niskisakyo"),
+        "delivered": ("delivered", "deliver bhaisakyo"),
+        "completed": ("completed", "complete bhaisakyo"),
+        "rejected": ("not accepted by the shop", "shop le accept garna sakena"),
+        "cancelled": ("cancelled", "cancel bhaisakyo"),
+    }
+    english_status, nepali_status = status_text.get(order.get("status"), ("status needs checking", "status check garnu parcha"))
+    items = order.get("items", [])
+    item_text = ", ".join(f"{int(item.get('quantity', 0))}x {item.get('name') or item.get('product_name')}" for item in items)
+    if not item_text:
+        item_text = "item details unavailable" if language == "en" else "item ko detail bhetiyena"
+    if language == "en":
+        return f"Latest order {order['order_id']} is {english_status}. Items: {item_text}. Total: NPR {order['total']}."
+    return f"Tapai ko latest order {order['order_id']} {nepali_status}. Items: {item_text}. Total: NPR {order['total']}."
+
+
+async def _send_support_alert(chat_id, cart, text, support_request, extra_complaint=None):
+    customer_key = cart.customer_phone or chat_id
+    latest = db.list_customer_orders(customer_key, limit=1) if hasattr(db, "list_customer_orders") else []
+    latest_summary = f"{latest[0]['order_id']}/{latest[0]['status']}" if latest else "none"
+    display_name = cart.customer_name.strip() or mask_chat_id(chat_id)
+    phone = cart.customer_phone or _verified_sender_phone(chat_id) or mask_chat_id(chat_id)
+    message = (
+        f"SUPPORT REQUEST: {display_name}, wa {phone}, latest order {latest_summary}, "
+        f"message: {str(text).strip()[:300]}"
+    )
+    if extra_complaint:
+        message += (
+            f"\nCUSTOMER COMPLAINT: {extra_complaint['complaint_id']} ({extra_complaint['category']})"
+            f"\nCustomer message: {extra_complaint['original_message'][:300]}"
+            f"\nCustomer context summary: {extra_complaint['summary']}"
+        )
+
+    complaint_claimed = False
+    if extra_complaint:
+        complaint_claimed = db.claim_complaint_notification(extra_complaint["complaint_id"], "owner")
+    delivered = False
+    destinations = list(dict.fromkeys(owner_chat_ids()))
+    for destination in destinations:
+        try:
+            delivered = bool(await send_text(destination, message)) or delivered
+        except Exception as error:
+            print("Support notification failed:", type(error).__name__)
+    db.finish_support_request(support_request["id"], delivered)
+    if extra_complaint and complaint_claimed:
+        db.finish_complaint_notification(extra_complaint["complaint_id"], delivered, "" if delivered else "WAHA did not confirm delivery", "owner")
+        if delivered:
+            db.update_complaint(extra_complaint["complaint_id"], status="OWNER_NOTIFIED", actor="system")
+    return delivered
+
+
+async def _handle_support_intent(chat_id, cart, text, intent, complaint_plan=None, follow_up_only=False):
+    language = reply_language(text)
+    if intent == "recommendation":
+        products = db.recommended_products(limit=4) if hasattr(db, "recommended_products") else current_products(db)[:4]
+        if not products:
+            return _code_reply(
+                "There are no available menu items to recommend right now. Type 'menu' to check again later.",
+                "Ahile recommend garna milne available menu item chaina. Pachi herna 'menu' type garnuhos.",
+                language,
+            )
+        lines = [f"{product['name']} — NPR {product['price']}" for product in products]
+        listing = "\n".join(lines)
+        return _code_reply(
+            f"Here are a few available choices:\n{listing}\nWhich item would you like, and how many?",
+            f"Yi available option haru chan:\n{listing}\nKun item ra kati ota chahinchha?",
+            language,
+        )
+
+    if intent == "order_status":
+        customer_key = cart.customer_phone or chat_id
+        orders = db.list_customer_orders(customer_key, limit=1) if hasattr(db, "list_customer_orders") else []
+        legacy_complaint = _fallback_complaint(text)
+        if legacy_complaint:
+            _unused_response, complaint = await _record_customer_complaint(
+                chat_id, cart, text, legacy_complaint, notify_owner=False
+            )
+            support_request = db.create_support_request(
+                chat_id, text, customer_key=cart.customer_phone or _verified_sender_phone(chat_id) or chat_id
+            )
+            delivered = False
+            if support_request["should_notify"]:
+                delivered = await _send_support_alert(chat_id, cart, text, support_request, complaint)
+            if not orders:
+                if delivered or support_request.get("already_notified"):
+                    handoff_en = "I've sent the concern to the owner; they will message you here."
+                    handoff_ne = "Tapai ko concern owner lai pathaeko chhu; uha le yahai message garnuhunchha."
+                elif not support_request["should_notify"]:
+                    handoff_en = "Your concern is recorded; an owner alert is already being sent for a recent request."
+                    handoff_ne = "Tapai ko concern record bhayo; bharkharai ko request ko owner alert pathaune kram ma cha."
+                else:
+                    handoff_en = "Your concern is saved, but I couldn't confirm the owner alert was delivered."
+                    handoff_ne = "Tapai ko concern save bhayo, tara owner alert pugyo bhanera confirm garna sakina."
+                response = _code_reply(
+                    f"I couldn't find an order linked to this WhatsApp number. {handoff_en} Please share your Order ID.",
+                    f"Yo WhatsApp number sanga order bhetiyena. {handoff_ne} Order ID pathaunuhos.",
+                    language,
+                )
+                return f"{response} Complaint reference: {complaint['complaint_id']}."
+            return _format_latest_order(orders[0], language) + f" Complaint reference: {complaint['complaint_id']}."
+        if not orders:
+            return _code_reply(
+                "I couldn't find an order linked to this WhatsApp number. Please send your Order ID or the number used to order.",
+                "Yo WhatsApp number sanga link bhayeko order bhetiyena. Order ID wa order garda use gareko number pathaunuhos.",
+                language,
+            )
+        return _format_latest_order(orders[0], language)
+
+    fallback = _fallback_complaint(text) or {}
+    complaint = None
+    if complaint_plan or fallback:
+        plan = complaint_plan or fallback
+        if not plan.get("complaint_category"):
+            plan = {**plan, "complaint_category": fallback.get("complaint_category", "general")}
+        _unused_response, complaint = await _record_customer_complaint(chat_id, cart, text, plan, notify_owner=False)
+
+    support_request = db.create_support_request(
+        chat_id, text, customer_key=cart.customer_phone or _verified_sender_phone(chat_id) or chat_id
+    )
+    delivered = False
+    if support_request["should_notify"]:
+        delivered = await _send_support_alert(chat_id, cart, text, support_request, complaint)
+
+    if delivered:
+        status_line_en = "I've told the shop owner; they will message you here."
+        status_line_ne = "Shop owner lai tapai ko message bataeko chhu; uha le yahai message garnuhunchha."
+    elif support_request.get("already_notified"):
+        status_line_en = "Your request is recorded, and I have already sent the owner a recent alert."
+        status_line_ne = "Tapai ko request record bhayo, ra owner lai bharkharai alert pathaisakeko chhu."
+    elif not support_request["should_notify"]:
+        status_line_en = "Your request is saved; an owner alert is already being sent for a recent request."
+        status_line_ne = "Tapai ko request save bhayo; bharkharai ko request ko owner alert pathaune kram ma cha."
+    else:
+        status_line_en = "Your request is saved, but I couldn't confirm the WhatsApp alert reached the owner (owner lai reach garna sakina)."
+        status_line_ne = "Tapai ko request save bhayo, tara owner samma WhatsApp alert pugyo bhanera confirm garna sakina."
+    if follow_up_only:
+        response = _code_reply(
+            f"I don't have confirmed details for that. {status_line_en}",
+            f"Yo kura ko pakka detail ma sanga chaina. {status_line_ne}",
+            language,
+        )
+    elif intent == "complaint_payment":
+        response = _code_reply(
+            f"I'm sorry you're dealing with this. {status_line_en} Please send your Order ID so the owner can check. I can't verify payments or promise refunds.",
+            f"Yo samasya bhayeko ma maaf garnuhola. {status_line_ne} Owner le check garna Order ID pathaunuhos. Ma payment verify wa refund promise garna sakdina.",
+            language,
+        )
+    else:
+        response = _code_reply(
+            f"I understand. {status_line_en} Please send your Order ID and a short note about what you need help with.",
+            f"Bujhe hajur. {status_line_ne} Order ID ra ke sahayog chahiyeko ho chhoto ma pathaunuhos.",
+            language,
+        )
+    if complaint:
+        response += f" Complaint reference: {complaint['complaint_id']}."
+    return response
 
 
 async def send_text(chat_id: str, text: str):
@@ -402,7 +633,7 @@ async def _notify_complaint_customer(complaint_id):
     return delivered
 
 
-async def _record_customer_complaint(chat_id, cart, text, plan):
+async def _record_customer_complaint(chat_id, cart, text, plan, notify_owner=True):
     fallback = _fallback_complaint(text) or {}
     category = str(plan.get("complaint_category") or fallback.get("complaint_category") or "general").casefold()
     valid_categories = {category_name for category_name, _pattern in COMPLAINT_PATTERNS}
@@ -441,7 +672,7 @@ async def _record_customer_complaint(chat_id, cart, text, plan):
         conversation=cart.conversation_history[-12:],
         summary_source=summary_source,
     )
-    notified = await _notify_complaint_owner(complaint["complaint_id"])
+    notified = await _notify_complaint_owner(complaint["complaint_id"]) if notify_owner else False
     response = str(plan.get("reply") or "Sorry hai, tapai ko concern bujhe. Maile yo record gareko chhu.").strip()
     unsupported_claim = re.search(
         r"owner.{0,30}(?:notified|contacted)|refund.{0,30}(?:issued|processed|approved)|"
@@ -458,10 +689,9 @@ async def _record_customer_complaint(chat_id, cart, text, plan):
     return response, complaint
 
 
-async def handle(chat_id: str, text: str, customer_name: str = ""):
+async def _handle_message(chat_id: str, text: str, customer_name: str, path_tracker):
     pairing_secret = os.getenv("OWNER_PAIRING_SECRET", "")
     owner, owner_reason = await resolved_owner_identity(chat_id)
-    print(f"sender={mask_chat_id(chat_id)} is_owner={owner} reason={owner_reason}")
 
     if str(text) == "/whoami":
         await send_text(chat_id, "You are the shop owner." if owner else "You are a customer.")
@@ -603,6 +833,15 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
 
     if not owner:
         cart = Cart.load(db, chat_id)
+        profile = db.get_customer_profile(customer_identity(chat_id)) if hasattr(db, "get_customer_profile") else None
+        if profile:
+            if not cart.customer_name:
+                cart.customer_name = profile.get("name", "")
+            if not cart.customer_phone:
+                cart.customer_phone = profile.get("contact_phone", "")
+            if not cart.address and profile.get("location"):
+                cart.address = profile["location"]
+                cart.address_validated = False
         owner_command = re.sub(r"\s+", " ", str(text).strip()).casefold()
         while owner_command and unicodedata.category(owner_command[-1]).startswith("P"):
             owner_command = owner_command[:-1].rstrip()
@@ -620,49 +859,143 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
     cart.remember("user", text)
     cart_state_before = deepcopy(cart.to_dict())
     shop_open = bool(db.get_business_setting("shop_open", True))
-    complaint_plan = None
     fallback_complaint = _fallback_complaint(text)
-    if fallback_complaint:
-        try:
-            proposed = await asyncio.wait_for(asyncio.to_thread(ask_ai, text, cart), timeout=12)
-            if isinstance(proposed, dict) and proposed.get("intent") == "complaint":
-                proposed["_source"] = "gemini"
-            complaint_plan = proposed if str(proposed.get("intent", "")).casefold() == "complaint" else fallback_complaint
-        except Exception as error:
-            print("Complaint triage fallback:", type(error).__name__)
-            complaint_plan = fallback_complaint
+    support_intent = classify_support_intent(text)
+    cancellation_complaint = bool(fallback_complaint and fallback_complaint.get("complaint_category") == "cancellation")
+    pending_interrupt = bool(
+        cart.pending_question
+        and support_intent in {"complaint_payment", "human_request"}
+    )
 
-    if complaint_plan:
-        answer, _complaint = await _record_customer_complaint(chat_id, cart, text, complaint_plan)
-        action = None
-    else:
+    answer = None
+    action = None
+    if cancellation_complaint:
+        support_intent = "complaint_payment"
+    if not pending_interrupt and not cancellation_complaint:
         checkout_request = re.search(r"\b(checkout|check out|confirm order|place (?:the )?order)\b", str(text), re.I)
         if not shop_open and checkout_request:
             answer = db.get_business_setting("shop_status_message", "") or "We are currently closed and not accepting new orders."
+        else:
+            answer, action = process_customer_message(
+                cart, text, db, chat_id, classify_items=False,
+                defer_support_intents=not bool(cart.pending_question),
+            )
+        if answer:
+            path_tracker["path"] = "rules"
+            cart.consecutive_unknown = 0
+
+    if answer is None and action is None:
+        if cart.pending_question and support_intent not in {"complaint_payment", "human_request"}:
+            support_intent = None
+        if support_intent in {"complaint_payment", "order_status", "human_request", "recommendation"}:
+            path_tracker["path"] = "support"
+            answer = await _handle_support_intent(chat_id, cart, text, support_intent, fallback_complaint)
+            cart.consecutive_unknown = 0
+            action = None
+        elif fallback_complaint:
+            path_tracker["path"] = "support"
+            answer = await _handle_support_intent(chat_id, cart, text, "complaint_payment", fallback_complaint)
+            cart.consecutive_unknown = 0
             action = None
         else:
-            answer, action = process_customer_message(cart, text, db, chat_id)
+            classified = classify_customer_intent(text, db)
+            if classified["intent"] == "UNAVAILABLE_ITEM":
+                products = current_products(db)
+                alternatives = ", ".join(item["name"] for item in products)
+                answer = f"Maaf garnuhola, {classified['product']} menu ma available chaina. Available items: {alternatives}."
+                path_tracker["path"] = "rules"
+                cart.consecutive_unknown = 0
+            else:
+                answer = None
+
+    if answer is None and action is None:
+        daily_limit = _daily_gemini_limit()
+        customer_key = cart.customer_phone or _verified_sender_phone(chat_id) or chat_id
+        try:
+            call_allowed = db.claim_ai_call(customer_key, daily_limit=daily_limit) if hasattr(db, "claim_ai_call") else True
+        except Exception as error:
+            print("Gemini quota check failed:", type(error).__name__)
+            call_allowed = False
+        if call_allowed:
+            try:
+                plan = await asyncio.wait_for(asyncio.to_thread(ask_ai, text, cart), timeout=15)
+            except asyncio.TimeoutError:
+                plan = None
+            except Exception as error:
+                print("Gemini planning failed:", type(error).__name__)
+                plan = None
+        else:
+            plan = None
+
+        if isinstance(plan, dict) and str(plan.get("intent", "")).casefold() == "complaint":
+            path_tracker["path"] = "support"
+            plan["_source"] = "gemini"
+            answer = await _handle_support_intent(chat_id, cart, text, "complaint_payment", plan)
+            cart.consecutive_unknown = 0
+            action = None
+        elif isinstance(plan, dict) and bool(plan.get("needs_owner")):
+            path_tracker["path"] = "support"
+            answer = await _handle_support_intent(chat_id, cart, text, "human_request", follow_up_only=True)
+            cart.consecutive_unknown = 0
+            action = None
+        elif isinstance(plan, dict) and str(plan.get("intent", "")).casefold() in {
+            "add", "set_quantity", "remove", "replace", "exclude", "order_all", "undo", "clear",
+            "cart", "total", "checkout", "customize", "note", "availability", "menu", "order_status", "repeat_order",
+        }:
+            try:
+                answer, action = apply_conversation_plan(cart, plan, db)
+                if answer:
+                    path_tracker["path"] = "gemini"
+                    cart.consecutive_unknown = 0
+            except Exception as error:
+                print("Gemini plan rejected:", type(error).__name__)
+                answer, action = None, None
+        elif isinstance(plan, dict) and str(plan.get("intent", "")).casefold() in {"reply", "unknown"} and validate_ai_reply(plan):
+            products_by_name = {product["name"].casefold(): product for product in current_products(db)}
+            reply = str(plan["reply"]).strip()
+            suggestions = [products_by_name[name.casefold()] for name in plan.get("suggested_items", [])]
+            if suggestions:
+                suggestion_lines = ", ".join(f"{product['name']} (NPR {product['price']})" for product in suggestions)
+                reply = f"{reply}\nAvailable menu choices: {suggestion_lines}"
+            if len(reply) <= 400:
+                answer = reply
+                action = None
+                path_tracker["path"] = "gemini"
+                cart.consecutive_unknown = 0
 
         if answer is None and action is None:
-            try:
-                plan = await asyncio.wait_for(asyncio.to_thread(ask_ai, text, cart), timeout=12)
-                answer, action = apply_conversation_plan(cart, plan, db)
-            except asyncio.TimeoutError:
-                answer = "Maaf garnuhola, message bujhna dhilo bhayo. Menu item ra quantity feri pathaunu hola."
-            except Exception as error:
-                print("Conversation planning failed:", type(error).__name__)
-                answer = "Ali clear bhayena hajur. Kun item chahiyo wa ke sodhna chahanu bhayo?"
+            if cart.consecutive_unknown >= 2:
+                cart.consecutive_unknown = 0
+                path_tracker["path"] = "support"
+                answer = await _handle_support_intent(chat_id, cart, text, "human_request", follow_up_only=True)
+            else:
+                cart.consecutive_unknown += 1
+                path_tracker["path"] = "fallback"
+                if cart.consecutive_unknown == 1:
+                    answer = _code_reply(
+                        "Sorry, I didn't catch that. You can try '2 buff momo', or type 'menu' to see the choices.",
+                        "Maaf, bujhina. '2 buff momo' jasto lekhnuhos, wa menu herna 'menu' type garnuhos.",
+                        reply_language(text),
+                    )
+                else:
+                    menu = menu_text(db)
+                    answer = _code_reply(
+                        f"Here is the available menu:\n{menu}\nType 'owner' to talk to the shop owner.",
+                        f"Available menu yo ho:\n{menu}\nShop owner sanga kura garna 'owner' type garnuhos.",
+                        reply_language(text),
+                    )
 
-        if not shop_open:
-            previous_items = cart_state_before.get("items", {})
-            added_items = any(quantity > previous_items.get(name, 0) for name, quantity in cart.items.items())
-            if action == "confirm" or added_items:
-                cart = Cart.from_dict(cart_state_before)
-                answer = db.get_business_setting("shop_status_message", "") or "We are currently closed and not accepting new orders."
-                action = None
-            elif answer and re.search(r"\b(menu|are you open|open now|accept new orders)\b", str(text), re.I):
-                closed_message = db.get_business_setting("shop_status_message", "") or "We are currently closed and not accepting new orders."
-                answer = f"{answer}\n{closed_message}"
+    if not shop_open and answer and action != "confirm":
+        previous_items = cart_state_before.get("items", {})
+        added_items = any(quantity > previous_items.get(name, 0) for name, quantity in cart.items.items())
+        if added_items:
+            cart = Cart.from_dict(cart_state_before)
+            answer = db.get_business_setting("shop_status_message", "") or "We are currently closed and not accepting new orders."
+            path_tracker["path"] = "rules"
+            action = None
+
+    if answer and path_tracker["path"] == "rules":
+        cart.consecutive_unknown = 0
 
     if action == "confirm":
         cart.confirmation_key = hashlib.sha256(
@@ -704,10 +1037,25 @@ async def handle(chat_id: str, text: str, customer_name: str = ""):
     if answer:
         cart.remember("assistant", answer)
     cart.save(db, chat_id)
+    if hasattr(db, "save_customer_profile"):
+        db.save_customer_profile(
+            customer_identity(chat_id),
+            name=cart.customer_name or None,
+            contact_phone=cart.customer_phone or None,
+            location=cart.address if cart.address_validated else None,
+        )
 
     if answer:
         await send_text(chat_id, answer)
         return
+
+
+async def handle(chat_id: str, text: str, customer_name: str = ""):
+    path_tracker = {"path": "rules"}
+    try:
+        await _handle_message(chat_id, text, customer_name, path_tracker)
+    finally:
+        print(f"message path={path_tracker['path']} sender={mask_chat_id(chat_id)}")
 
 
 async def process_webhook_event(event_id: str, chat_id: str, text: str, customer_name: str):

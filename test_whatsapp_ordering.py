@@ -1,7 +1,10 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
+import app as app_module
 from commerce import Cart, format_owner_notification, process_customer_message
 from database import Database
 
@@ -33,6 +36,120 @@ class WhatsAppOrderingTests(unittest.TestCase):
 
     def add_sample_cart(self):
         return self.send("dai 2 plate chicken momo ra 1 cold drink")
+
+    def test_customer_can_update_name_contact_and_location(self):
+        cart = Cart.load(self.db, self.phone)
+        cart.customer_chat_id = self.phone
+        cart.customer_name = "Old Name"
+        cart.customer_phone = "9779800000000"
+        cart.contact_confirmed = True
+        cart.save(self.db, self.phone)
+
+        process_customer_message(cart, "change my name to Maya Rai", self.db, self.phone, classify_items=False)
+        process_customer_message(cart, "change my number to 9812345678", self.db, self.phone, classify_items=False)
+        process_customer_message(cart, "change my location to Ward 6, Bijaypur, Dharan", self.db, self.phone, classify_items=False)
+        cart.save(self.db, self.phone)
+
+        saved = Cart.load(self.db, self.phone)
+        profile = self.db.get_customer_profile("wa:9779705974665")
+        self.assertEqual(saved.customer_name, "Maya Rai")
+        self.assertEqual(saved.customer_phone, "9779812345678")
+        self.assertTrue(saved.contact_confirmed)
+        self.assertEqual(saved.address, "Ward 6, Bijaypur, Dharan")
+        self.assertTrue(saved.address_validated)
+        self.assertEqual(profile["name"], "Maya Rai")
+        self.assertEqual(profile["contact_phone"], "9779812345678")
+        self.assertEqual(profile["location"], "Ward 6, Bijaypur, Dharan")
+
+    def test_customer_can_request_a_contact_edit_and_complete_it_next_turn(self):
+        cart = Cart.load(self.db, self.phone)
+        cart.customer_chat_id = self.phone
+        cart.customer_name = "Maya Rai"
+        cart.customer_phone = "9779800000000"
+        cart.contact_confirmed = True
+        cart.pending_question = "fulfillment"
+        cart.save(self.db, self.phone)
+
+        prompt, action = process_customer_message(cart, "change my contact number", self.db, self.phone, classify_items=False)
+        self.assertIsNone(action)
+        self.assertEqual(cart.pending_question, "profile_edit_contact")
+        self.assertIn("number", prompt.lower())
+        process_customer_message(cart, "not-a-number", self.db, self.phone, classify_items=False)
+        self.assertEqual(cart.customer_phone, "9779800000000")
+        self.assertEqual(cart.pending_question, "profile_edit_contact")
+        process_customer_message(cart, "9811112222", self.db, self.phone, classify_items=False)
+        self.assertEqual(cart.customer_phone, "9779811112222")
+        self.assertTrue(cart.contact_confirmed)
+        self.assertEqual(cart.pending_question, "fulfillment")
+
+    def test_customer_profile_edits_do_not_rewrite_old_order_snapshot(self):
+        cart = Cart.load(self.db, self.phone)
+        cart.customer_chat_id = self.phone
+        cart.items = {"Chicken Momo": 1}
+        cart.customer_name = "Old Name"
+        cart.customer_phone = "9779705974665"
+        cart.contact_confirmed = True
+        cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Dharan"
+        cart.address_validated = True
+        cart.confirmation_key = "profile-edit-order-snapshot"
+        order = self.db.create_order(cart, cart.customer_phone, cart.customer_name)
+
+        process_customer_message(cart, "change my name to New Name", self.db, self.phone, classify_items=False)
+        process_customer_message(cart, "change my location to Ward 8, Dharan", self.db, self.phone, classify_items=False)
+
+        historical = self.db.get_order(order["order_id"])
+        self.assertEqual(historical["customer_name"], "Old Name")
+        self.assertEqual(historical["address"], "Ward 5, Dharan")
+
+    def test_profile_edit_persists_across_cart_reload_and_rejects_outside_location(self):
+        chat = self.phone
+        self.db.save_customer_profile(
+            "wa:9779705974665", name="Maya Rai", contact_phone="9800000000",
+            location="Ward 5, Bijaypur, Dharan",
+        )
+        with patch.object(app_module, "db", self.db), \
+             patch.object(app_module, "resolved_owner_identity", new=AsyncMock(return_value=(False, "none"))), \
+             patch.object(app_module, "owner_chat_ids", return_value=[]), \
+             patch.object(app_module, "SHOP_OWNER_PHONE", ""), \
+             patch.object(app_module, "send_text", new=AsyncMock(return_value=True)):
+            asyncio.run(app_module.handle(chat, "change my location to Ward 4, Itahari"))
+            profile = self.db.get_customer_profile("wa:9779705974665")
+            self.assertEqual(profile["location"], "Ward 5, Bijaypur, Dharan")
+            with self.db.connection() as connection:
+                connection.execute("DELETE FROM customer_carts WHERE customer_key=?", ("wa:9779705974665",))
+            asyncio.run(app_module.handle(chat, "menu"))
+
+        restored = Cart.load(self.db, chat)
+        self.assertEqual(restored.customer_name, "Maya Rai")
+        self.assertEqual(restored.customer_phone, "9779800000000")
+        self.assertEqual(restored.address, "Ward 5, Bijaypur, Dharan")
+        self.assertFalse(restored.address_validated)
+
+    def test_plate_unit_is_optional_for_item_quantity(self):
+        answer = self.send("2 plate chicken momo")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2})
+        self.assertIn("2x Chicken Momo", answer)
+
+        self.db.save_customer_cart("wa:9779705974665", Cart().to_dict())
+        answer = self.send("2 chicken momo")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2})
+        self.assertIn("2x Chicken Momo", answer)
+
+    def test_plate_quantity_is_preserved_when_momo_variant_needs_clarification(self):
+        answer = self.send("2 plate momo")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.pending_question, "momo_variant")
+        self.assertEqual(cart.pending_quantity, 2)
+        self.assertIn("Kun momo", answer)
+
+        answer = self.send("Chicken")
+        cart = Cart.load(self.db, self.phone)
+        self.assertEqual(cart.items, {"Chicken Momo": 2})
+        self.assertIn("2x Chicken Momo", answer)
 
     def test_jhol_momo_is_rejected_with_only_live_momo_alternatives(self):
         class ConfiguredMomoMenu:

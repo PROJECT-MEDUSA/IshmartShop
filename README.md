@@ -26,6 +26,7 @@ Customers already message local shops in informal English, Romanized Nepali, and
 - **SQLite is the primary store:** Orders, carts, products, settings, and conversation context use the same SQLite database. MongoDB files are retained only as an optional migration path.
 - **Complaints are durable cases:** A complaint keeps its original message, recent conversation, category, priority, optional sender-owned order reference, summary provenance, notification state, resolution notes, and audit events. A failed owner alert remains visible and can be retried from the dashboard.
 - **Business changes require an authorized owner:** Shop closure and WhatsApp product-availability changes require a second confirmation and are audited. Closed shops reject new cart additions and checkout; existing order tracking remains available.
+- **Non-order messages have their own route:** Support intents and recommendations use current SQLite data before the item classifier. Other messages receive one Gemini call with a validated reply contract; invalid claims, prices, contacts, or product suggestions fall back to a short clarification ladder. Conversation context is stored as the latest six messages.
 
 ## Complaints and owner controls
 
@@ -92,6 +93,8 @@ ADMIN_SESSION_SECRET=...
 ```
 
 Generate the admin password hash with `venv/bin/python admin_auth.py`, then put the printed hash in `.env`. Use a unique random `ADMIN_SESSION_SECRET`. `OWNER_PAIRING_SECRET` is optional if the owner will pair through WhatsApp. `SHOP_DB_PATH` is optional; by default the app stores data in `data/ishmartshop.sqlite3`.
+
+Gemini calls are limited to 20 per customer per hour and 300 total per UTC day by default. Set `GEMINI_DAILY_LIMIT` in the process environment to change the daily limit. The bot logs one redacted message-path line (`rules`, `support`, `gemini`, or `fallback`) without logging customer text.
 
 Start the app:
 

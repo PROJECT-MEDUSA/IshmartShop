@@ -89,6 +89,8 @@ class Cart:
         self.confirmation_key = ""
         self.customer_chat_id = ""
         self.conversation_history = []
+        self.consecutive_unknown = 0
+        self.profile_edit_return_question = ""
         self.excluded_products = []
         self.last_change_snapshot = None
 
@@ -104,9 +106,13 @@ class Cart:
         cart.awaiting_confirmation = cart.state == "awaiting_customer_confirmation"
         cart.conversation_history = [
             {"role": str(turn.get("role", "")), "text": str(turn.get("text", ""))[:1000]}
-            for turn in (cart.conversation_history or [])[-12:]
+            for turn in (cart.conversation_history or [])[-6:]
             if isinstance(turn, dict) and turn.get("role") in {"user", "assistant"}
         ]
+        try:
+            cart.consecutive_unknown = max(0, min(2, int(cart.consecutive_unknown)))
+        except (TypeError, ValueError):
+            cart.consecutive_unknown = 0
         cart.excluded_products = list(dict.fromkeys(
             str(name) for name in (cart.excluded_products or []) if isinstance(name, str)
         ))
@@ -134,7 +140,9 @@ class Cart:
             "general_note": self.general_note,
             "confirmation_key": self.confirmation_key,
             "customer_chat_id": self.customer_chat_id,
-            "conversation_history": self.conversation_history[-12:],
+            "conversation_history": self.conversation_history[-6:],
+            "consecutive_unknown": self.consecutive_unknown,
+            "profile_edit_return_question": self.profile_edit_return_question,
             "excluded_products": self.excluded_products,
             "last_change_snapshot": self.last_change_snapshot,
         }
@@ -150,7 +158,7 @@ class Cart:
     def remember(self, role, text):
         if role in {"user", "assistant"} and str(text or "").strip():
             self.conversation_history.append({"role": role, "text": str(text).strip()[:1000]})
-            self.conversation_history = self.conversation_history[-12:]
+            self.conversation_history = self.conversation_history[-6:]
 
     def _snapshot(self):
         self.last_change_snapshot = {
@@ -490,6 +498,47 @@ def _save_address(cart, address, repository, city_reply=False):
 def _handle_pending_answer(cart, text, repository):
     answer = text.strip()
     pending = cart.pending_question
+    edit_fields = {
+        "profile_edit_name": "name",
+        "profile_edit_contact": "contact",
+        "profile_edit_location": "location",
+    }
+    if pending in edit_fields:
+        field = edit_fields[pending]
+        if field == "name":
+            if not _is_full_name(answer):
+                return "Hajur ko full name dinu hola, first ra last name sahit."
+            cart.customer_name = answer[:120]
+            repository.save_customer_profile(customer_identity(cart.customer_chat_id), name=cart.customer_name)
+            confirmation = f"Name update gare: {cart.customer_name}."
+        elif field == "contact":
+            phone = _normalize_customer_phone(answer)
+            if not phone:
+                return "Valid Nepal mobile number pathaunuhos."
+            cart.customer_phone = phone
+            cart.contact_confirmed = True
+            repository.save_customer_profile(customer_identity(cart.customer_chat_id), contact_phone=phone)
+            confirmation = f"Contact number update gare: {phone}."
+        else:
+            status = _service_area_status(answer, repository)
+            if status == "outside":
+                return _area_rejection(repository)
+            if cart.delivery == "Delivery" and status != "inside":
+                return "Location kun city/municipality ma ho? Delivery area bhitra ko city ra exact address dinu hola."
+            if not _has_specific_address(answer):
+                return "Exact address dinu hola: ward/house number, tole, chowk, wa najik ko landmark."
+            cart.address = answer[:500]
+            cart.address_candidate = ""
+            cart.address_validated = True
+            repository.save_customer_profile(customer_identity(cart.customer_chat_id), location=cart.address)
+            confirmation = f"Location update gare: {cart.address}."
+        return_question = cart.profile_edit_return_question
+        cart.profile_edit_return_question = ""
+        cart.pending_question = return_question
+        if return_question:
+            return f"{confirmation} { _next_checkout_question(cart, repository) }"
+        return confirmation
+
     if pending == "name":
         name = re.sub(r"^(?:my name is|mero naam|naam)\s*[:=-]?\s*", "", answer, flags=re.I).strip()
         if not _is_full_name(name):
@@ -584,7 +633,7 @@ def _append_general_note(cart, note):
         cart.general_note = "; ".join(part for part in (cart.general_note, note) if part)[:1000]
 
 
-def process_customer_message(cart: Cart, text: str, database=None, sender_phone=""):
+def process_customer_message(cart: Cart, text: str, database=None, sender_phone="", classify_items=True, defer_support_intents=False):
     repository = database or db
     stripped = text.strip()
     normalized = stripped.casefold()
@@ -593,6 +642,45 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
         cart.customer_chat_id = str(sender_phone)
     if sender_phone and not cart.customer_phone:
         cart.customer_phone = _verified_sender_phone(sender_phone)
+
+    edit_pending = {
+        "profile_edit_name", "profile_edit_contact", "profile_edit_location",
+    }
+    if cart.pending_question in edit_pending:
+        response = _handle_pending_answer(cart, stripped, repository)
+        if response:
+            return response, None
+
+    contact_terms = r"(?:contact\s+number|phone\s+number|mobile\s+number|contact|phone|mobile|number)"
+    edit_patterns = (
+        ("name", re.compile(r"\b(?:change|update|edit|correct)\s+(?:my\s+)?(?:full\s+)?name\s+(?:to|as)\s+(.+)$|\bmy name is\s+(.+)$", re.I)),
+        ("contact", re.compile(rf"\b(?:change|update|edit|correct)\s+(?:my\s+)?{contact_terms}\s+(?:to|as)\s+(.+)$|\bmy new {contact_terms}\s+(?:is\s+)?(.+)$", re.I)),
+        ("location", re.compile(r"\b(?:change|update|edit|correct)\s+(?:my\s+)?(?:location|address)\s+(?:to|as)\s+(.+)$|\bmy (?:new )?(?:location|address) is\s+(.+)$", re.I)),
+    )
+    request_pattern = re.compile(rf"\b(?:change|update|edit|correct)\s+(?:my\s+)?(full name|name|{contact_terms}|location|address)\s*[.!?]*$", re.I)
+    request = request_pattern.search(stripped)
+    if request:
+        target = request.group(1).casefold()
+        field = "name" if "name" in target else "contact" if any(term in target for term in ("contact", "phone", "mobile", "number")) else "location"
+        cart.profile_edit_return_question = cart.pending_question
+        cart.pending_question = {"name": "profile_edit_name", "contact": "profile_edit_contact", "location": "profile_edit_location"}[field]
+        prompts = {
+            "name": "Sure, what full name should I use?",
+            "contact": "Sure, what Nepal mobile number should I use?",
+            "location": "Sure, what location or address should I save?",
+        }
+        return prompts[field], None
+
+    for field, pattern in edit_patterns:
+        match = pattern.search(stripped)
+        if not match:
+            continue
+        value = next((group.strip().rstrip(".!?") for group in match.groups() if group and group.strip()), "")
+        cart.profile_edit_return_question = cart.pending_question
+        cart.pending_question = {"name": "profile_edit_name", "contact": "profile_edit_contact", "location": "profile_edit_location"}[field]
+        response = _handle_pending_answer(cart, value, repository)
+        if response:
+            return response, None
 
     if CANCEL_PATTERN.search(normalized):
         cart.clear("cancelled")
@@ -612,14 +700,16 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
     if _matches(r"\b(total|kati bhayo|kati bho|kati cha|bill|jamma)\b|जम्मा|कति", normalized):
         return (f"Tapai ko current total NPR {cart.total(items, repository)} ho." if cart.items else "Your cart is empty."), None
 
-    if _matches(r"\b(order status|status of (?:my )?order|order.*(?:confirm|status)|(?:confirm|confirmed).*order|mero order.*(?:confirm|status))\b|मेरो अर्डर.*(?:पुष्टि|स्थिति)", normalized):
+    status_question = _matches(r"\b(order status|status of (?:my )?order|order.*(?:confirm|status)|(?:confirm|confirmed).*order|mero order.*(?:confirm|status))\b|मेरो अर्डर.*(?:पुष्टि|स्थिति)", normalized)
+    if status_question and not (defer_support_intents and classify_support_intent(stripped) == "order_status"):
         orders = repository.list_customer_orders(cart.customer_chat_id) if cart.customer_chat_id and hasattr(repository, "list_customer_orders") else []
         if not orders:
             return "Yo WhatsApp bata purano order bhetiyena hajur.", None
         latest = orders[0]
         return f"Tapai ko latest order {latest['order_id']} ko status: {latest['status']}.", None
 
-    if _matches(r"\b(what have i ordered|what is in my cart|my cart|cart|mero order|order ma|order dekha|k k bhayo|k k cha|summary)\b|मेरो अर्डर|के के", normalized):
+    cart_question = _matches(r"\b(what have i ordered|what is in my cart|my cart|cart|mero order|order ma|order dekha|k k bhayo|k k cha|summary)\b|मेरो अर्डर|के के", normalized)
+    if cart_question and (cart.pending_question or classify_support_intent(stripped) != "order_status"):
         return cart.summary(items, repository), None
 
     if _matches(r"\b(menu|available|paucha|pauxa|menu dekha)\b", normalized):
@@ -892,6 +982,9 @@ def process_customer_message(cart: Cart, text: str, database=None, sender_phone=
 
     if _matches(r"\b(confirm|pakkai|yes|haan|ho)\b", normalized) and cart.items and cart.state != "awaiting_customer_confirmation":
         return _next_checkout_question(cart, repository), None
+
+    if not classify_items:
+        return None, None
 
     classified = classify_customer_intent(stripped, repository)
     if classified["intent"] == "UNAVAILABLE_ITEM":
@@ -1291,6 +1384,20 @@ def classify_customer_intent(text: str, database=None):
         r"(?:want|need|gimme|get|order|khannu|khana|chahiyo)\s+(?:[a-zA-Z]+\s+)?([a-zA-Z][a-zA-Z0-9 -]{2,35})",
         r"\b(?:dai|didi|mam|sir|hajur)\b\s+([a-zA-Z][a-zA-Z0-9 -]{2,30})\s+(?:cha|chha)",
     )
+    invalid_product_words = {
+        "i", "my", "me", "we", "you", "paid", "already", "did", "didn't", "didnt",
+        "get", "got", "where", "when", "why", "not", "is", "are", "was", "order",
+    }
+
+    def valid_candidate(candidate):
+        words = candidate.casefold().split()
+        letter_count = sum(character.isalpha() for character in candidate)
+        return (
+            1 <= len(words) <= 4
+            and letter_count >= 3
+            and not any(word in invalid_product_words for word in words)
+        )
+
     for pattern in candidate_patterns:
         match = re.search(pattern, normalized, re.I)
         if match:
@@ -1298,14 +1405,47 @@ def classify_customer_intent(text: str, database=None):
             candidate = re.sub(r"\s+", " ", candidate).strip(" -")
             if re.search(r"\b(help|something|anything|advice|idea|story|joke|deciding|earlier|tonight)\b", candidate, re.I):
                 return {"intent": "UNCLEAR_ITEM", "product": ""}
-            if len(candidate) >= 3:
+            if valid_candidate(candidate):
                 return {"intent": "UNAVAILABLE_ITEM", "product": candidate[:50]}
+            return {"intent": "UNCLEAR_ITEM", "product": ""}
 
     words = re.findall(r"[a-zA-Z]+", normalized)
     subject_words = [word for word in words if word.casefold() not in STOP_SUBJECT_WORDS]
     if subject_words:
         candidate = " ".join(subject_words[:4])
-        if len(candidate) >= 3:
+        if valid_candidate(candidate):
             return {"intent": "UNAVAILABLE_ITEM", "product": candidate[:50]}
 
     return {"intent": "UNCLEAR_ITEM", "product": ""}
+
+
+def classify_support_intent(text: str):
+    """Return the highest-priority non-order support intent, if any."""
+    normalized = str(text or "").casefold()
+    if re.search(
+        r"\b(paid|payment|esewa|khalti|fonepay|refund|money|charged|wrong order|cold|late|complaint|problem)\b"
+        r"|पैसा|तिरे|भुक्तानी|समस्या|गुनासो|फिर्ता|ढिला|चिसो",
+        normalized,
+    ):
+        return "complaint_payment"
+    if re.search(
+        r"\b(where is my order|order status|track(?:ing)?|order kata|kahile aaucha|order aayena|mero order aako chaina|"
+        r"didn['’]?t get|didnt get|not received|still waiting)\b|"
+        r"मेरो अर्डर कहाँ|अर्डर आएन|कहिले आउँछ|अर्डर आएको छैन",
+        normalized,
+    ):
+        return "order_status"
+    if re.search(
+        r"\b(owner|manager|human|shopkeeper|talk to someone|call me|speak to someone|real person)\b"
+        r"|मालिक|सञ्चालक|मान्छेसँग कुरा|फोन गर्नु",
+        normalized,
+    ):
+        return "human_request"
+    if re.search(
+        r"\b(recommend|recommendation|suggest|popular|best seller|what should i (?:eat|order)|"
+        r"i want to eat|what to eat|what do you recommend)\b"
+        r"|bhok lagyo|k khane|kei khana|ke khau|kun khane|के खाने|के खाऊँ|भोक लाग्यो",
+        normalized,
+    ):
+        return "recommendation"
+    return None
