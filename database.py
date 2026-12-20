@@ -498,18 +498,26 @@ class Database:
         name_parts = re.findall(r"[A-Za-z\u0900-\u097f]+", str(customer_name or ""))
         if len(name_parts) < 2 or not cart.customer_name or len(re.findall(r"[A-Za-z\u0900-\u097f]+", cart.customer_name)) < 2:
             raise ValueError("Customer full name is required")
-        if not phone or phone != normalize_phone(cart.customer_phone) or not cart.contact_confirmed:
+        if (not re.fullmatch(r"977(?:97|98)\d{8}", phone)
+            or phone != normalize_phone(cart.customer_phone) or not cart.contact_confirmed):
             raise ValueError("A customer-provided or verified and confirmed contact number is required")
         if not cart.fulfillment_confirmed:
             raise ValueError("Delivery or pickup preference is required")
         if cart.delivery not in {"Delivery", "Pickup"}:
             raise ValueError("Choose delivery or pickup before confirming")
-        if not cart.address.strip() or not cart.address_validated:
-            raise ValueError("A specific customer location or address is required")
-        areas = self.get_business_setting("service_areas", ["Dharan"])
-        areas = [str(area).strip() for area in areas if str(area).strip()] if isinstance(areas, list) else ["Dharan"]
-        if cart.delivery == "Delivery" and not any(re.search(rf"(?<!\w){re.escape(area)}(?!\w)", cart.address, re.I) for area in areas):
-            raise ValueError(f"Delivery is currently available only within {', '.join(areas or ['Dharan'])}")
+        if cart.delivery == "Delivery":
+            if not cart.address.strip() or not cart.address_validated:
+                raise ValueError("A specific delivery address is required")
+            if not re.search(
+                r"\b(?:ward|wada)\s*[0-9०-९]+\b|\b(?:house|ghar)\s*(?:no\.?|number|#)?\s*[0-9०-९]+\b|\b(?:tole|tol|chowk|chok|road|marg|street|galli|near|beside|opposite|landmark)\b|(?:वडा\s*[0-9०-९]+|टोल|चोक|मार्ग|सडक|गल्ली|घर\s*(?:नं|नम्बर))",
+                cart.address,
+                re.I,
+            ):
+                raise ValueError("A specific delivery address is required")
+            areas = self.get_business_setting("service_areas", ["Dharan"])
+            areas = [str(area).strip() for area in areas if str(area).strip()] if isinstance(areas, list) else ["Dharan"]
+            if not any(re.search(rf"(?<!\w){re.escape(area)}(?!\w)", cart.address, re.I) for area in areas):
+                raise ValueError(f"Delivery is currently available only within {', '.join(areas or ['Dharan'])}")
         now = utc_now()
         confirmation_key = getattr(cart, "confirmation_key", "")
         with self.connection() as db:
@@ -542,7 +550,7 @@ class Database:
                                               special_instructions, general_note, confirmation_key, notification_pending, created_at, updated_at)
                                           VALUES ('PENDING-' || lower(hex(randomblob(8))), ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, 1, ?, ?)
             """, (customer_id, phone, customer_name, getattr(cart, "customer_chat_id", ""),
-                cart.delivery, cart.address,
+                cart.delivery, cart.address if cart.delivery == "Delivery" else "",
                                     getattr(cart, "special_instructions", ""), general_note,
                   confirmation_key or None, now, now))
             order_row_id = cursor.lastrowid

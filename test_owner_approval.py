@@ -16,8 +16,8 @@ def owner_db(monkeypatch):
     temp_dir = tempfile.TemporaryDirectory()
     database = Database(Path(temp_dir.name) / "owner-test.sqlite3")
     monkeypatch.setattr(app_module, "db", database)
-    monkeypatch.setattr(app_module, "SHOP_OWNER_PHONE", "9705974665")
-    monkeypatch.setenv("SHOP_OWNER_PHONE", "9705974665")
+    monkeypatch.setattr(app_module, "SHOP_OWNER_PHONE", "9779800000000")
+    monkeypatch.setenv("SHOP_OWNER_PHONE", "9779800000000")
     monkeypatch.setenv("OWNER_PAIRING_SECRET", "test-long-owner-secret")
     monkeypatch.setattr(app_module, "owner_pairing_attempts", {})
     monkeypatch.setattr(app_module, "owner_lid_cache", {})
@@ -172,7 +172,7 @@ def test_owner_other_messages_never_touch_cart_or_gemini(owner_db, monkeypatch):
 
 
 def test_lid_resolved_to_owner_phone_is_remembered(owner_db, monkeypatch):
-    chat = "9705974665@lid"
+    chat = "9779800000000@lid"
     async def lookup(_chat):
         owner_db.set_business_setting("owner_chat_ids", [_chat])
         return True
@@ -276,18 +276,18 @@ def test_unpaired_command_does_not_override_pending_checkout_question(owner_db, 
 
     run("accept", chat)
 
-    assert "full name" in send_text.await_args.args[1].lower()
+    assert "delivery ki pickup" in send_text.await_args.args[1].lower()
 
 
 def test_lid_resolution_uses_waha_api_and_remembers_owner(owner_db, monkeypatch):
-    chat = "9705974665@lid"
+    chat = "9779800000000@lid"
     calls = []
 
     class Response:
         status_code = 200
 
         def json(self):
-            return {"phone": "+977 9705974665"}
+            return {"phone": "+977 9800000000"}
 
     class MockClient:
         def __init__(self, timeout):
@@ -312,7 +312,7 @@ def test_lid_resolution_uses_waha_api_and_remembers_owner(owner_db, monkeypatch)
     run("/whoami", chat)
     run("accept", chat)
 
-    assert calls == [("http://localhost:3000/api/test-session/lids/9705974665", {"X-Api-Key": "test-api-key"})]
+    assert calls == [("http://localhost:3000/api/test-session/lids/9779800000000", {"X-Api-Key": "test-api-key"})]
     assert owner_db.get_business_setting("owner_chat_ids") == [chat]
     assert send_text.await_args_list[0].args[1] == "You are the shop owner."
 

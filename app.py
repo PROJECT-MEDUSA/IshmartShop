@@ -448,8 +448,8 @@ async def _notify_new_order_owner(order_id):
             if await send_text(destination, message):
                 delivered = True
                 error = ""
-                break
-            error = "WAHA did not confirm delivery"
+            else:
+                error = "WAHA did not confirm delivery"
         except Exception as exc:
             error = f"WAHA send failed: {type(exc).__name__}"
     db.mark_notification_sent(order_id, delivered, error)

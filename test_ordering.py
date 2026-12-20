@@ -57,8 +57,8 @@ class OrderingTests(unittest.TestCase):
             self.assertIn("Reply 1 to accept, 2 to reject", notification)
 
     def test_phone_normalization(self):
-        self.assertEqual(normalize_nepal_phone("9705974665"), "9779705974665")
-        self.assertEqual(normalize_nepal_phone("9779705974665"), "9779705974665")
+        self.assertEqual(normalize_nepal_phone("9800000000"), "9779800000000")
+        self.assertEqual(normalize_nepal_phone("9779800000000"), "9779800000000")
 
     def test_duplicate_confirmation_does_not_create_without_cart(self):
         process_customer_message(self.cart, "chicken momo 1 plate")

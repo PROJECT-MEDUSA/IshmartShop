@@ -151,21 +151,77 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(invalid.status_code, 400)
 
     def test_confirmed_order_sends_mocked_owner_notification(self):
-        app_module.SHOP_OWNER_PHONE = "9705974665"
+        fake_owner_phone = "9779800000000"
         customer = "9800000002@c.us"
-        with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)) as send_mock:
-            import asyncio
-            asyncio.run(app_module.handle(customer, "chicken momo 2 plate", "Test Person"))
-            asyncio.run(app_module.handle(customer, "pickup", "Test Person"))
-            asyncio.run(app_module.handle(customer, "checkout", "Test Person"))
-            asyncio.run(app_module.handle(customer, "yes", "Test Person"))
-            asyncio.run(app_module.handle(customer, "Ward 5, Bijaypur, Dharan", "Test Person"))
-            asyncio.run(app_module.handle(customer, "confirm", "Test Person"))
-        owner_call = next(call for call in send_mock.await_args_list if call.args[0] == "9779705974665@c.us")
-        self.assertEqual(owner_call.args[0], "9779705974665@c.us")
-        self.assertIn("NEW ORDER", owner_call.args[1])
-        self.assertIn("Test Person", owner_call.args[1])
-        self.assertIn("NPR 360", owner_call.args[1])
+        with tempfile.TemporaryDirectory() as directory:
+            isolated_db = Database(Path(directory) / "confirmed-order.sqlite3")
+            with patch.dict(os.environ, {
+                "SHOP_OWNER_PHONE": fake_owner_phone,
+                "OWNER_PAIRING_SECRET": "fake-owner-pairing-secret",
+            }), patch.object(app_module, "db", isolated_db), \
+                 patch.object(app_module, "SHOP_OWNER_PHONE", fake_owner_phone), \
+                 patch.object(app_module, "owner_chat_ids", return_value=[]), \
+                 patch.object(app_module, "send_text", new=AsyncMock(return_value=True)) as send_mock:
+                asyncio.run(app_module.handle(customer, "chicken momo 2 plate", "Test Person"))
+                asyncio.run(app_module.handle(customer, "checkout", "Test Person"))
+                asyncio.run(app_module.handle(customer, "pickup", "Test Person"))
+                asyncio.run(app_module.handle(customer, "yes", "Test Person"))
+                asyncio.run(app_module.handle(customer, "confirm", "Test Person"))
+            owner_call = next(
+                call for call in send_mock.await_args_list
+                if call.args[0] == "9779800000000@c.us"
+            )
+            self.assertEqual(owner_call.args[0], "9779800000000@c.us")
+            self.assertIn("NEW ORDER", owner_call.args[1])
+            self.assertIn("Test Person", owner_call.args[1])
+            self.assertIn("NPR 360", owner_call.args[1])
+
+    def _create_order_for_owner_alert_test(self):
+        cart = Cart()
+        process_customer_message(cart, "chicken momo 1 plate", db, "9800000088@c.us")
+        cart.delivery = "Pickup"
+        cart.fulfillment_confirmed = True
+        cart.address = "Ward 5, Bijaypur, Dharan"
+        cart.address_validated = True
+        cart.customer_phone = "9779800000088"
+        cart.contact_confirmed = True
+        cart.customer_name = "Alert Test Customer"
+        cart.customer_chat_id = "9800000088@c.us"
+        return db.create_order(cart, cart.customer_phone, cart.customer_name)
+
+    def test_new_order_alert_reaches_paired_lid_and_phone_owner(self):
+        order = self._create_order_for_owner_alert_test()
+        paired_owner = "9800000089@lid"
+        with patch.object(app_module, "SHOP_OWNER_PHONE", "9800000009"), \
+             patch.object(
+                 app_module,
+                 "owner_chat_ids",
+                 return_value=[paired_owner, "9779800000009@c.us", paired_owner],
+             ), \
+             patch.object(app_module, "send_text", new=AsyncMock(return_value=True)) as send_mock:
+            self.assertTrue(asyncio.run(app_module._notify_new_order_owner(order["order_id"])))
+
+        self.assertEqual(
+            [call.args[0] for call in send_mock.await_args_list],
+            [paired_owner, "9779800000009@c.us"],
+        )
+
+    def test_new_order_alert_continues_after_first_recipient_raises(self):
+        order = self._create_order_for_owner_alert_test()
+        paired_owner = "9800000090@lid"
+        with patch.object(app_module, "SHOP_OWNER_PHONE", "9800000010"), \
+             patch.object(app_module, "owner_chat_ids", return_value=[paired_owner]), \
+             patch.object(
+                 app_module,
+                 "send_text",
+                 new=AsyncMock(side_effect=[RuntimeError("simulated send failure"), True]),
+             ) as send_mock:
+            self.assertTrue(asyncio.run(app_module._notify_new_order_owner(order["order_id"])))
+
+        self.assertEqual(
+            [call.args[0] for call in send_mock.await_args_list],
+            [paired_owner, "9779800000010@c.us"],
+        )
 
     def test_failed_new_order_alert_is_visible_and_retryable_from_admin(self):
         self.client.post("/api/admin/login", json={"password": "test-password-123"})
@@ -191,7 +247,7 @@ class DashboardIntegrationTests(unittest.TestCase):
             self.assertIn("No shopkeeper WhatsApp destination", failed["notification_error"])
             send_mock.assert_not_awaited()
 
-            with patch.object(app_module, "SHOP_OWNER_PHONE", "9705974665"), \
+            with patch.object(app_module, "SHOP_OWNER_PHONE", "9779800000000"), \
                  patch.object(app_module, "owner_chat_ids", return_value=[]), \
                  patch.object(app_module, "send_text", new=AsyncMock(return_value=True)) as retry_send:
                 response = self.client.post(
@@ -205,7 +261,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(retried["notification_error"], "")
         self.assertEqual(retried["notification_attempts"], 2)
         retry_send.assert_awaited_once()
-        self.assertEqual(retry_send.await_args.args[0], "9779705974665@c.us")
+        self.assertEqual(retry_send.await_args.args[0], "9779800000000@c.us")
         self.assertIn(order["order_id"], retry_send.await_args.args[1])
 
     def test_waha_owner_send_failure_is_saved_and_owner_retry_succeeds(self):
@@ -222,7 +278,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         cart.customer_chat_id = "9800000078@c.us"
         order = db.create_order(cart, cart.customer_phone, cart.customer_name)
 
-        with patch.object(app_module, "SHOP_OWNER_PHONE", "9705974665"), \
+        with patch.object(app_module, "SHOP_OWNER_PHONE", "9779800000000"), \
              patch.object(app_module, "owner_chat_ids", return_value=[]), \
              patch.object(app_module, "send_text", new=AsyncMock(return_value=False)):
             self.assertFalse(asyncio.run(app_module._notify_new_order_owner(order["order_id"])) )
@@ -230,7 +286,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertIn("WAHA did not confirm", failed["notification_error"])
         self.assertEqual(failed["notification_attempts"], 1)
 
-        with patch.object(app_module, "SHOP_OWNER_PHONE", "9705974665"), \
+        with patch.object(app_module, "SHOP_OWNER_PHONE", "9779800000000"), \
              patch.object(app_module, "owner_chat_ids", return_value=[]), \
              patch.object(app_module, "send_text", new=AsyncMock(return_value=True)) as retry_send:
             response = self.client.post(
@@ -240,7 +296,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["notification_sent"])
         self.assertEqual(response.json()["notification_pending"], 0)
-        retry_send.assert_awaited_once_with("9779705974665@c.us", unittest.mock.ANY)
+        retry_send.assert_awaited_once_with("9779800000000@c.us", unittest.mock.ANY)
 
     def test_duplicate_webhook_event_is_claimed_only_once(self):
         self.client.post("/api/admin/login", json={"password": "test-password-123"})
@@ -319,7 +375,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         chat = "9800000061@c.us"
         with patch.object(app_module, "send_text", new=AsyncMock(return_value=True)):
             import asyncio
-            for text in ("2 chicken momo", "checkout", "yes", "pickup", "Ward 5, Bijaypur, Dharan", "confirm"):
+            for text in ("2 chicken momo", "checkout", "pickup", "yes", "confirm"):
                 asyncio.run(app_module.handle(chat, text, "Maya Rai"))
 
         pending = self.client.get("/api/orders?status=pending")
@@ -329,7 +385,7 @@ class DashboardIntegrationTests(unittest.TestCase):
         self.assertEqual(order["customer_phone"], "9779800000061")
         detail = self.client.get(f"/api/orders/{order['order_id']}").json()
         self.assertEqual(detail["customer_chat_id"], chat)
-        self.assertEqual(detail["address"], "Ward 5, Bijaypur, Dharan")
+        self.assertEqual(detail["address"], "")
         self.assertEqual(detail["items"][0]["quantity"], 2)
 
     def test_accept_sends_one_exact_customer_notification_and_records_admin(self):
